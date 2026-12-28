@@ -1,0 +1,871 @@
+/* Java Core Handbook: routing, progress, search, flashcards. Plain script, no build step.
+   Data: the manifest is inlined in index.html; lessons load from modules/mNN.json on demand;
+   data/search.json, data/cards.json and data/tables.json load the first time they are needed. */
+(function () {
+  'use strict';
+
+  var manifest = JSON.parse(document.getElementById('manifest').textContent);
+  var MODS = manifest.modules;
+  var view = document.getElementById('view');
+  var sidebar = document.getElementById('sidebar');
+  var scrim = document.getElementById('scrim');
+  var menuBtn = document.getElementById('menu-btn');
+
+  // ---------- small helpers ----------
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function el(html) { var t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; }
+  function modById(id) { for (var i = 0; i < MODS.length; i++) if (MODS[i].id === id) return MODS[i]; return null; }
+  function pct(a, b) { return b ? Math.round((a / b) * 100) : 0; }
+
+  // ======================================================================
+  // MOTION HELPERS. Motion answers the learner. CSS transitions, element.animate and
+  // View Transitions only; every JS-staged effect checks REDUCED and otherwise just changes state.
+  // Durations and easings are read from the tokens in styles.css, so there is one place to tune them.
+  // ======================================================================
+  var REDUCED = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  function canAnimate() { return !REDUCED.matches && !!Element.prototype.animate; }
+  function token(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+  function ms(name) { return parseFloat(token(name)) || 0; }
+  // Returns null when nothing animates, so callers can fall through to the end state.
+  function animate(node, frames, opts) {
+    if (!node || !canAnimate()) return null;
+    var time = typeof opts.duration === 'number' ? opts.duration : ms(opts.duration || '--t-base');
+    var o = { duration: time, delay: opts.delay || 0, fill: opts.fill || 'none' };
+    var ease = opts.easing || '--ease-out';
+    o.easing = ease.indexOf('--') === 0 ? token(ease) || 'ease-out' : ease;
+    try { return node.animate(frames, o); } catch (e) { return null; }
+  }
+  // A stroke that draws itself; the path or circle needs pathLength="1".
+  function draw(shape, duration, delay) {
+    animate(shape, [{ strokeDasharray: '1 1', strokeDashoffset: 1 }, { strokeDasharray: '1 1', strokeDashoffset: 0 }],
+      { duration: duration, delay: delay, fill: 'backwards' });
+  }
+
+  // "12 / 24 studied", with the first number able to roll to its new value.
+  function countHtml(done, total) { return '<span class="num"><span>' + done + '</span></span> / ' + total + ' studied'; }
+  function setCount(node, done, total, how) {
+    var was = node.querySelector('.num > span'), old = was ? was.textContent : null;
+    node.innerHTML = countHtml(done, total);
+    if (!how || old === null || old === String(done)) return;
+    var num = node.querySelector('.num'), now = num.firstChild;
+    if (how === 'quiet') { animate(now, [{ opacity: 0 }, { opacity: 1 }], { duration: '--t-fast' }); return; }
+    if (!animate(now, [{ transform: 'translateY(70%)', opacity: 0 }, { transform: 'none', opacity: 1 }], {})) return;
+    var ghost = el('<span class="num-old" aria-hidden="true"></span>');
+    ghost.textContent = old;
+    num.appendChild(ghost);
+    var out = animate(ghost, [{ transform: 'none', opacity: 1 }, { transform: 'translateY(-70%)', opacity: 0 }], { fill: 'forwards' });
+    out.onfinish = out.oncancel = function () { ghost.remove(); };
+  }
+
+  // One toast at a time: a new one replaces the old one.
+  var toastBox = document.getElementById('toast'), toastTimer = 0;
+  function showToast(text) {
+    clearTimeout(toastTimer);
+    var t = el('<div class="toast" title="Dismiss"></div>');
+    t.textContent = text;
+    toastBox.innerHTML = '';
+    toastBox.appendChild(t);
+    animate(t, [{ opacity: 0, transform: 'translateY(12px)' }, { opacity: 1, transform: 'none' }], {});
+    toastTimer = setTimeout(hideToast, 4000);
+  }
+  function hideToast() {
+    clearTimeout(toastTimer);
+    var t = toastBox.firstElementChild;
+    if (!t) return;
+    var out = animate(t, [{ opacity: 1 }, { opacity: 0 }], { fill: 'forwards' });
+    if (out) out.onfinish = function () { t.remove(); }; else t.remove();
+  }
+  toastBox.addEventListener('click', hideToast);
+
+  // Diagrams assemble once, when they first come into view. Shapes first, then connectors.
+  var figObserver = null, figPlayed = null;
+  function cellBox(g) {
+    // geometry only: a label's foreignObject is 100% of the SVG and would swallow the box
+    var x = Infinity, y = Infinity;
+    g.querySelectorAll('rect,ellipse,circle,path,polygon,polyline,line,image').forEach(function (n) {
+      var b = n.getBBox();
+      x = Math.min(x, b.x); y = Math.min(y, b.y);
+    });
+    return x === Infinity ? { x: 0, y: 0 } : { x: x, y: y };
+  }
+  function isConnector(g) {
+    if (g.querySelector('rect,ellipse')) return false;
+    var path = g.querySelector('path');
+    return !!path && path.getAttribute('fill') === 'none';   // notes and cylinders are filled paths
+  }
+  function readingOrder(cells) {
+    cells.sort(function (a, b) { return a.y - b.y; });
+    var row = 0, top = -Infinity;
+    cells.forEach(function (c) { if (c.y - top > 24) { row++; top = c.y; } c.row = row; });
+    return cells.sort(function (a, b) { return a.row - b.row || a.x - b.x; });
+  }
+  function assemble(fig) {
+    try {
+      var shapes = [], links = [];
+      fig.querySelectorAll('.diagram-canvas g[data-cell-id]').forEach(function (g) {
+        var id = g.getAttribute('data-cell-id');
+        if (id === '0' || id === '1' || g.querySelector('g[data-cell-id]')) return;
+        var box = cellBox(g);
+        (isConnector(g) ? links : shapes).push({ g: g, x: box.x, y: box.y });
+      });
+      var cells = readingOrder(shapes).concat(readingOrder(links));
+      // last delay + one --t-base stays within 600 ms whatever the cell count
+      var step = Math.min(30, 400 / Math.max(1, cells.length - 1));
+      cells.forEach(function (c, i) {
+        animate(c.g, [{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }],
+          { delay: i * step, fill: 'backwards' });
+      });
+    } catch (e) { /* the figure simply stays as it is */ }
+  }
+  function playFigure(fig) {
+    if (!figPlayed || figPlayed.has(fig)) return;
+    figPlayed.add(fig);
+    figObserver.unobserve(fig);
+    assemble(fig);
+  }
+  // Figures already on screen start in the same frame as the render or jump, so they never blink.
+  function playVisibleFigures() {
+    if (!figObserver) return;
+    view.querySelectorAll('figure.diagram').forEach(function (fig) {
+      if (figPlayed.has(fig) || fig.closest('details:not([open])')) return;
+      var r = fig.getBoundingClientRect();
+      if (r.height && r.top < window.innerHeight && r.bottom > 0) playFigure(fig);
+    });
+  }
+  function dropFigures() { if (figObserver) figObserver.disconnect(); figObserver = figPlayed = null; }
+  function watchFigures() {
+    dropFigures();
+    if (!canAnimate() || !('IntersectionObserver' in window) || !window.WeakSet) return;
+    figPlayed = new WeakSet();
+    figObserver = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) { if (en.isIntersecting) playFigure(en.target); });
+    }, { rootMargin: '0px 0px 48px 0px' });
+    view.querySelectorAll('figure.diagram').forEach(function (f) { figObserver.observe(f); });
+    playVisibleFigures();
+  }
+
+  // Page changes go through one place: the content cross-fades, and the last navigation wins.
+  var navSeq = 0, shownKey = null, vt = null;
+  function swapView(seq, key, paint, onError) {
+    function update() {
+      if (seq !== navSeq) return;
+      var before = view.getBoundingClientRect().top;
+      try { paint(); shownKey = key; } catch (e) { if (onError) onError(); else throw e; }
+      // the outgoing picture stays where it was on screen even though the page has scrolled
+      if (vt) document.documentElement.style.setProperty('--vt-shift', (before - view.getBoundingClientRect().top) + 'px');
+    }
+    if (!document.startViewTransition || REDUCED.matches || shownKey === null || shownKey === key) { update(); return; }
+    var t = vt = document.startViewTransition(update);
+    var quiet = function () { /* a skipped transition rejects; that is expected */ };
+    t.ready.catch(quiet);
+    t.updateCallbackDone.catch(quiet);
+    t.finished.catch(quiet).then(function () {
+      if (vt !== t) return;
+      vt = null;
+      document.documentElement.style.removeProperty('--vt-shift');
+    });
+  }
+  // For views that need data: "Loading" appears only if the fetch is actually slow.
+  function swapWhenLoaded(seq, key, path, loading, failed, paint) {
+    var slow = setTimeout(function () {
+      if (seq !== navSeq) return;
+      view.innerHTML = '<p class="loading">' + loading + '</p>';
+      shownKey = 'loading';
+    }, 150);
+    function fail() {
+      clearTimeout(slow);
+      if (seq !== navSeq) return;
+      view.innerHTML = '<p class="load-error">' + failed + '</p>';
+      shownKey = 'error';
+    }
+    load(path).then(function (data) {
+      clearTimeout(slow);
+      if (seq === navSeq) swapView(seq, key, function () { paint(data); }, fail);
+    }).catch(fail);
+  }
+  // ====================== end of motion helpers ==========================
+
+  // ---------- storage (one viewer, one browser; the page works without it) ----------
+  var store = {
+    get: function (k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+    set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage unavailable */ } }
+  };
+  var K_PROGRESS = 'jch.progress.v1', K_CARDS = 'jch.cards.v1', K_LAST = 'jch.last.v1', K_FC = 'jch.fcfilter.v1';
+  var progress = store.get(K_PROGRESS, {});   // { sectionId: 1 }
+  var cardMarks = store.get(K_CARDS, {});     // { cardId: 'known' | 'again' }
+  var lastSeen = store.get(K_LAST, null);     // { id, title, mod }
+
+  // ---------- study activity (last 60 days, the viewer's local dates) ----------
+  var K_ACT = 'jch.activity.v1', K_ACT_TODAY = 'jch.activity.today.v1';
+  var activity = store.get(K_ACT, {}) || {};                     // { 'YYYY-MM-DD': n }
+  var actToday = store.get(K_ACT_TODAY, {}) || {};               // { day, ids }: what today's n is made of
+  function dayKey(d) { return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
+  function daysAgo(n) { var d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() - n); return d; }
+  function countOn(d) { return activity[dayKey(d)] || 0; }
+  // Undoing only takes back what was counted today, so un-marking old work does not eat today's.
+  function recordActivity(item, on) {
+    var day = dayKey(new Date());
+    if (actToday.day !== day || !actToday.ids) actToday = { day: day, ids: {} };
+    if (!!actToday.ids[item] === on) return;
+    if (on) actToday.ids[item] = 1; else delete actToday.ids[item];
+    var n = Math.max(0, (activity[day] || 0) + (on ? 1 : -1));
+    if (n) activity[day] = n; else delete activity[day];
+    var oldest = dayKey(daysAgo(59));
+    Object.keys(activity).forEach(function (k) { if (k < oldest) delete activity[k]; });
+    store.set(K_ACT, activity);
+    store.set(K_ACT_TODAY, actToday);
+  }
+  function activityRow() {
+    var WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], MO = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    var squares = '', total = 0;
+    for (var i = 13; i >= 0; i--) {
+      var d = daysAgo(i), n = countOn(d), level = n >= 6 ? 3 : n >= 3 ? 2 : n >= 1 ? 1 : 0;
+      total += n;
+      squares += '<span class="day day-' + level + (i === 0 ? ' is-today' : '') + '" title="' + WD[d.getDay()] + ' ' + d.getDate() + ' ' + MO[d.getMonth()] + ': ' + n + ' studied"></span>';
+    }
+    var streak = 0, back = countOn(daysAgo(0)) ? 0 : 1;          // today may still be empty
+    while (countOn(daysAgo(back + streak))) streak++;
+    var week = 0;
+    for (var w = (new Date().getDay() + 6) % 7; w >= 0; w--) week += countOn(daysAgo(w));   // Monday to today
+    var text = [];
+    if (streak) text.push('<b>' + streak + '-day streak</b>');
+    else text.push('Mark a section as studied to start a streak.');
+    if (week) text.push('<span>' + week + ' studied this week</span>');
+    return '<div class="activity"><div class="days" role="img" aria-label="Study activity, last 14 days: ' + total + ' studied">' + squares + '</div>' +
+      '<p class="activity-text">' + text.join('') + '</p></div>';
+  }
+
+  // ---------- data loading ----------
+  var cache = {};
+  function load(path) {
+    if (!cache[path]) {
+      cache[path] = fetch(path).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }).catch(function (e) { delete cache[path]; throw e; });
+    }
+    return cache[path];
+  }
+
+  // ---------- progress ----------
+  function trackable(mod) { return (mod.sections || []).filter(function (s) { return s.kind !== 'refs'; }); }
+  function modProgress(mod) {
+    var secs = trackable(mod), done = 0;
+    secs.forEach(function (s) { if (progress[s.id]) done++; });
+    return { done: done, total: secs.length };
+  }
+  function overallProgress() {
+    var done = 0, total = 0;
+    MODS.forEach(function (m) { if (m.ready) { var p = modProgress(m); done += p.done; total += p.total; } });
+    return { done: done, total: total };
+  }
+  function paintOverall(how) {
+    var p = overallProgress();
+    var fill = document.getElementById('overall-fill'), v = pct(p.done, p.total);
+    if (v || fill.style.width) fill.style.width = v + '%';   // nothing to show: no transition from 0 to 0
+    setCount(document.getElementById('overall-text'), p.done, p.total, how);
+  }
+
+  // ---------- sidebar ----------
+  var current = { view: 'home', mod: null };
+  function paintSidebar() {
+    var cardsTotal = 0, tablesTotal = 0;
+    MODS.forEach(function (m) { if (m.ready) { cardsTotal += m.counts.cards; tablesTotal += m.counts.tables; } });
+    var h = '<div class="side-links">' +
+      '<a class="side-link' + (current.view === 'home' ? ' is-current' : '') + '" href="#home">Overview</a>' +
+      '<a class="side-link' + (current.view === 'flashcards' ? ' is-current' : '') + '" href="#flashcards">Interview flashcards <span class="side-count">' + cardsTotal + '</span></a>' +
+      '<a class="side-link' + (current.view === 'tables' ? ' is-current' : '') + '" href="#tables">Comparison tables <span class="side-count">' + tablesTotal + '</span></a>' +
+      '</div><div class="side-heading">Modules</div><ul class="mod-list">';
+    MODS.forEach(function (m) {
+      if (!m.ready) {
+        h += '<li><span class="mod-row is-soon"><span class="mod-num">' + m.n + '</span><span class="mod-title">' + esc(m.title) + '</span><span class="mod-state">not yet</span></span></li>';
+        return;
+      }
+      var p = modProgress(m), isCur = current.mod === m.id;
+      h += '<li><a class="mod-row' + (isCur ? ' is-current' : '') + '" href="#' + m.id + '" data-mod="' + m.id + '"><span class="mod-num">' + m.n + '</span><span class="mod-title">' + esc(m.title) + '</span>' +
+        (p.done === p.total
+          ? '<span class="mod-state is-done" title="' + p.done + ' of ' + p.total + ' studied"><svg class="mod-badge" viewBox="0 0 18 18" role="img" aria-label="Complete"><circle cx="9" cy="9" r="7.5" pathLength="1" transform="rotate(-90 9 9)"/><path pathLength="1" d="M5.6 9.3l2.3 2.3 4.5-4.8"/></svg></span>'
+          : '<span class="mod-state">' + p.done + '/' + p.total + '</span>') + '</a>';
+      if (isCur) {
+        h += '<ul class="sec-list">';
+        m.sections.forEach(function (s) {
+          h += '<li><a class="sec-link' + (progress[s.id] ? ' is-done' : '') + '" href="#' + s.id + '" data-sec="' + s.id + '"><span class="tick" aria-hidden="true"></span><span>' + esc(s.title) +
+            (s.hot ? '<span class="hot-dot" title="Interview hot"></span>' : '') + '</span></a></li>';
+        });
+        h += '<li class="sec-ink" role="presentation" aria-hidden="true" hidden></li></ul>';
+      }
+      h += '</li>';
+    });
+    sidebar.innerHTML = h + '</ul>';
+    var ink = sidebar.querySelector('.sec-ink');
+    if (ink && inkAt && inkAt.mod === current.mod) {   // rebuilt list: put the bar back before it moves
+      placeInk(ink, inkAt);
+      ink.hidden = false;
+      void ink.offsetHeight;
+    }
+    applyActive(false);
+  }
+  // The section being read: bold link plus one bar that glides along the edge of the list.
+  var activeSec = null, inkAt = null;
+  function placeInk(ink, at) { ink.style.transform = 'translateY(' + at.y + 'px)'; ink.style.height = at.h + 'px'; }
+  function applyActive(reveal) {
+    var list = sidebar.querySelector('.sec-list');
+    if (!list) return;
+    var link = null;
+    list.querySelectorAll('.sec-link').forEach(function (a) {
+      var on = a.dataset.sec === activeSec;
+      a.classList.toggle('is-active', on);
+      if (on) link = a;
+    });
+    var ink = list.querySelector('.sec-ink');
+    if (!link) { ink.hidden = true; return; }
+    inkAt = { mod: current.mod, y: link.parentNode.offsetTop, h: link.parentNode.offsetHeight };
+    ink.classList.toggle('is-gliding', !ink.hidden);
+    placeInk(ink, inkAt);
+    ink.hidden = false;
+    if (!reveal) return;
+    // scroll only the sidebar, never the page
+    var box = sidebar.getBoundingClientRect(), r = link.getBoundingClientRect();
+    if (r.top < box.top) sidebar.scrollTop -= box.top - r.top + 8;
+    else if (r.bottom > box.bottom) sidebar.scrollTop += r.bottom - box.bottom + 8;
+  }
+  function setMenu(open) {
+    sidebar.classList.toggle('is-open', open);
+    scrim.hidden = !open;
+    menuBtn.setAttribute('aria-expanded', String(open));
+  }
+  menuBtn.addEventListener('click', function () { setMenu(!sidebar.classList.contains('is-open')); });
+  scrim.addEventListener('click', function () { setMenu(false); });
+  sidebar.addEventListener('click', function (e) { if (e.target.closest('a')) setMenu(false); });
+
+  // ---------- home ----------
+  var homeSeen = false;
+  function renderHome(seq) {
+    current = { view: 'home', mod: null };
+    leaveModule();
+    paintSidebar();
+    swapView(seq, 'home', paintHome);
+  }
+  // Count up, fill and light the days: first visit of a page load only, and only if there is progress.
+  function introHome(done) {
+    var first = !homeSeen;
+    homeSeen = true;
+    if (!first || !done || !canAnimate()) return;
+    var num = view.querySelector('.count'), bar = view.querySelector('.home-status .bar > span');
+    var dur = ms('--t-bar'), t0 = null;
+    animate(bar, [{ width: '0%' }, { width: bar.style.width }], { duration: '--t-bar' });
+    num.textContent = '0';
+    var tick = function (now) {
+      if (t0 === null) t0 = now;
+      var k = Math.min(1, (now - t0) / dur);
+      num.textContent = Math.round(done * (1 - Math.pow(1 - k, 3)));
+      if (k < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    setTimeout(function () { num.textContent = done; }, dur + 100);   // even if frames were throttled
+    view.querySelectorAll('.day').forEach(function (d, i) {
+      animate(d, [{ opacity: 0 }, { opacity: 1 }], { delay: i * 20, fill: 'backwards' });
+    });
+  }
+  function paintHome() {
+    var ready = MODS.filter(function (m) { return m.ready; });
+    var p = overallProgress(), cards = 0, tables = 0;
+    ready.forEach(function (m) { cards += m.counts.cards; tables += m.counts.tables; });
+    var cont = lastSeen && modById(lastSeen.mod) && modById(lastSeen.mod).ready
+      ? '<a class="btn btn-primary" href="#' + lastSeen.id + '">Continue: ' + esc(lastSeen.title) + '</a>'
+      : (ready.length ? '<a class="btn btn-primary" href="#' + ready[0].id + '">Start with ' + esc(ready[0].title) + '</a>' : '');
+    var h = '<div class="home">' +
+      '<header class="home-head"><p class="eyebrow">Java 21 &middot; core to interview-ready</p><h1>Java Core Handbook</h1>' +
+      '<p class="lede">Every Java Core topic explained once, down to how it works inside, with comparison tables, draw.io diagrams and the interview questions that come with it.</p></header>' +
+      '<div class="home-status">' +
+      '<section class="panel"><h2>Your progress</h2><div class="status-num"><span class="count">' + p.done + '</span><small>of ' + p.total + ' sections studied</small></div>' +
+      '<div class="bar" style="margin-top:10px"><span style="width:' + pct(p.done, p.total) + '%"></span></div>' +
+      activityRow() +
+      '<div class="status-actions">' + cont + '</div></section>' +
+      '<section class="panel"><h2>Revision tools</h2><div class="tool-links">' +
+      '<a class="tool-link" href="#flashcards">Interview flashcards <span>' + cards + ' cards</span></a>' +
+      '<a class="tool-link" href="#tables">Comparison tables <span>' + tables + ' tables</span></a>' +
+      '<a class="tool-link" href="#home" id="focus-search">Search everything <span>press /</span></a>' +
+      '</div></section></div>' +
+      '<section class="home-section"><h2>How a lesson is marked up</h2><div class="legend">' +
+      '<div class="legend-item" style="--c:var(--accent)"><b>Key idea</b>The mental model to keep for the section.</div>' +
+      '<div class="legend-item" style="--c:var(--hot)"><b>Interviewers ask this</b>What is usually asked here and what a strong answer contains.</div>' +
+      '<div class="legend-item" style="--c:var(--bad)"><b>Gotcha</b>Surprising behaviour and common wrong answers.</div>' +
+      '<div class="legend-item" style="--c:var(--good)"><b>Spring connection</b>Where the concept shows up in Spring, JPA or Hibernate.</div>' +
+      '<div class="legend-item" style="--c:var(--alt)"><b>Comparison</b>Side-by-side table with when to use each option.</div>' +
+      '<div class="legend-item" style="--c:var(--alt)"><b>Java 21+</b>A badge with the release that introduced a feature.</div>' +
+      '</div></section>' +
+      '<section class="home-section"><h2>Modules <span class="side-count">' + ready.length + ' of ' + MODS.length + ' written</span></h2><div class="mod-cards">';
+    MODS.forEach(function (m) {
+      if (!m.ready) {
+        h += '<div class="mod-card is-soon"><div class="mod-card-num">' + m.n + '</div><div><h3>' + esc(m.title) + '</h3><p>' + esc(m.summary) + '</p></div><div class="mod-card-side">Not written yet</div></div>';
+        return;
+      }
+      var mp = modProgress(m), c = m.counts;
+      h += '<a class="mod-card" href="#' + m.id + '"><div class="mod-card-num">' + m.n + '</div><div><h3>' + esc(m.title) + '</h3><p>' + esc(m.summary) + '</p>' +
+        '<div class="mod-card-meta">' + c.sections + ' sections &middot; about ' + Math.round(c.minutes / 60 * 10) / 10 + ' h &middot; ' + c.diagrams + ' diagrams &middot; ' + c.tables + ' tables &middot; ' + c.cards + ' interview Q&amp;As</div></div>' +
+        '<div class="mod-card-side">' + (mp.done === mp.total ? '<span class="is-complete">Complete</span>' : mp.done + ' / ' + mp.total + ' studied') + '<div class="bar"><span style="width:' + pct(mp.done, mp.total) + '%"></span></div></div></a>';
+    });
+    view.innerHTML = h + '</div></section></div>';
+    document.title = 'Java Core Handbook';
+    window.scrollTo(0, 0);
+    introHome(p.done);
+  }
+
+  // ---------- module ----------
+  var spy = null;
+  function leaveModule() {
+    if (spy) { spy.disconnect(); spy = null; }
+    dropFigures();
+    activeSec = null;
+  }
+  function renderModule(seq, mod, anchor) {
+    var sameModule = current.view === 'module' && current.mod === mod.id && view.querySelector('.module[data-mod="' + mod.id + '"]');
+    current = { view: 'module', mod: mod.id };
+    if (sameModule) { paintSidebar(); goTo(anchor); playVisibleFigures(); return; }
+    leaveModule();
+    paintSidebar();
+    swapWhenLoaded(seq, mod.id, 'modules/' + mod.id + '.json', 'Loading ' + esc(mod.title) + '…',
+      'This module could not be loaded. Check your connection and reload the page.', function (sections) {
+      var c = mod.counts, p = modProgress(mod);
+      var h = '<article class="module" data-mod="' + mod.id + '"><header class="mod-head"><p class="eyebrow">Module ' + mod.n + '</p><h1>' + esc(mod.title) + '</h1><p class="lede">' + esc(mod.summary) + '</p>' +
+        '<div class="mod-meta"><span>' + c.sections + ' sections</span><span>about ' + Math.round(c.minutes / 60 * 10) / 10 + ' hours</span><span>' + c.diagrams + ' diagrams</span><span>' + c.tables + ' comparison tables</span><span>' + c.cards + ' interview Q&amp;As</span></div>' +
+        '<div class="mod-progress"><div class="bar"><span id="mod-bar" style="width:' + pct(p.done, p.total) + '%"></span></div><span id="mod-bar-text">' + countHtml(p.done, p.total) + '</span></div></header>';
+      sections.forEach(function (s, i) {
+        var next = sections[i + 1];
+        var tools = s.kind === 'interview'
+          ? '<div class="qa-tools" data-qa-tools><button type="button" class="chip" data-lvl="all" aria-pressed="true">All levels</button><button type="button" class="chip" data-lvl="fresher" aria-pressed="false">Fresher</button><button type="button" class="chip" data-lvl="junior" aria-pressed="false">Junior</button><button type="button" class="chip" data-lvl="mid" aria-pressed="false">Mid</button>' +
+            '<button type="button" class="chip" data-flag="hot" aria-pressed="false">Hot only</button><button type="button" class="chip" data-flag="trap" aria-pressed="false">Traps only</button><span class="qa-count" data-qa-count></span><span class="spacer"></span>' +
+            '<button type="button" class="btn" data-qa-toggle>Open all answers</button><a class="btn" href="#flashcards" data-fc-mod="' + mod.id + '">Practise as flashcards</a></div>'
+          : '';
+        h += '<section class="sec" id="' + s.id + '" data-kind="' + s.kind + '"><div class="sec-head"><h2>' + esc(s.title) +
+          (s.hot ? '<span class="badge badge-hot" title="Asked very often in interviews">Interview hot</span>' : '') + '</h2><span class="sec-min">about ' + s.minutes + ' min</span></div>' +
+          '<div class="prose">' + tools + s.html + '</div><div class="sec-foot">' +
+          (s.kind !== 'refs' ? '<button type="button" class="done-btn" data-done="' + s.id + '" aria-pressed="' + (progress[s.id] ? 'true' : 'false') + '">' +
+            '<svg class="done-mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path pathLength="1" d="M4.6 8.3l2.3 2.3 4.5-4.8"/></svg>' +
+            '<span>' + (progress[s.id] ? 'Studied' : 'Mark as studied') + '</span></button>' : '<span></span>') +
+          (next ? '<a class="next-link" href="#' + next.id + '">Next: ' + esc(next.title) + ' &rarr;</a>' : '<a class="next-link" href="#home">Back to overview</a>') +
+          '</div></section>';
+      });
+      view.innerHTML = h + '</article>';
+      document.title = mod.title + ' · Java Core Handbook';
+      view.querySelectorAll('[data-qa-tools]').forEach(applyQaFilter);
+      startSpy(mod);
+      goTo(anchor);
+      watchFigures();
+    });
+  }
+
+  // Opening by script must be instant, or the scroll target is measured mid-transition.
+  function setOpenNow(list, open) {
+    list.forEach(function (d) { d.classList.add('no-anim'); d.open = open; });
+    requestAnimationFrame(function () { requestAnimationFrame(function () {
+      list.forEach(function (d) { d.classList.remove('no-anim'); });
+    }); });
+  }
+
+  function goTo(anchor) {
+    var target = anchor && document.getElementById(anchor);
+    if (!target || anchor === current.mod) { window.scrollTo(0, 0); return; }
+    var d = target.closest('details');   // the target itself when it is a <details>
+    if (d) setOpenNow([d], true);
+    target.scrollIntoView();
+  }
+
+  function startSpy(mod) {
+    if (spy) spy.disconnect();
+    if (!('IntersectionObserver' in window)) return;
+    spy = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        var id = en.target.id;
+        if (id !== activeSec) { activeSec = id; applyActive(true); }
+        var s = mod.sections.filter(function (x) { return x.id === id; })[0];
+        if (s) { lastSeen = { id: id, title: s.title, mod: mod.id }; store.set(K_LAST, lastSeen); }
+      });
+    }, { rootMargin: '-15% 0px -70% 0px' });
+    view.querySelectorAll('.sec').forEach(function (s) { spy.observe(s); });
+  }
+
+  function applyQaFilter(tools) {
+    var sec = tools.closest('.sec');
+    var lvl = (tools.querySelector('[data-lvl][aria-pressed="true"]') || {}).dataset.lvl;
+    var hot = tools.querySelector('[data-flag="hot"]').getAttribute('aria-pressed') === 'true';
+    var trap = tools.querySelector('[data-flag="trap"]').getAttribute('aria-pressed') === 'true';
+    var shown = 0, all = sec.querySelectorAll('details.qa');
+    all.forEach(function (d) {
+      var ok = (lvl === 'all' || d.dataset.level === lvl) && (!hot || d.dataset.hot === '1') && (!trap || d.dataset.trap === '1');
+      d.classList.toggle('is-hidden', !ok);
+      if (ok) shown++;
+    });
+    tools.querySelector('[data-qa-count]').textContent = shown + ' of ' + all.length + ' questions';
+  }
+
+  function toggleStudied(btn) {
+    var id = btn.dataset.done, mod = modById(id.split('-')[0]);
+    if (!mod) return;
+    var on = !progress[id];
+    if (on) progress[id] = 1; else delete progress[id];
+    store.set(K_PROGRESS, progress);
+    recordActivity('s:' + id, on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.querySelector('span').textContent = on ? 'Studied' : 'Mark as studied';
+    var p = modProgress(mod), how = on ? 'roll' : 'quiet';
+    var bar = document.getElementById('mod-bar');
+    if (bar) { bar.style.width = pct(p.done, p.total) + '%'; setCount(document.getElementById('mod-bar-text'), p.done, p.total, how); }
+    paintSidebar();
+    paintOverall(how);
+
+    // the sidebar was just rebuilt: animate only what this click changed
+    var tick = sidebar.querySelector('.sec-link[data-sec="' + id + '"] .tick');
+    if (!on) {
+      animate(tick, [{ opacity: 0 }, { opacity: 1 }], { duration: '--t-fast' });
+      if (p.done < p.total) hideToast();
+      return;
+    }
+    animate(btn, [{ transform: 'scale(.97)' }, { transform: 'scale(1)' }], { easing: '--ease-spring' });
+    draw(btn.querySelector('.done-mark path'), '--t-slow');
+    animate(tick, [{ transform: 'translateY(1px) scale(0)' }, { transform: 'translateY(1px) scale(1)' }], { duration: '--t-slow', easing: '--ease-spring' });
+    if (p.done === p.total) {
+      var badge = sidebar.querySelector('.mod-row[data-mod="' + mod.id + '"] .mod-badge');
+      if (badge) { draw(badge.querySelector('circle'), '--t-slow'); draw(badge.querySelector('path'), '--t-base', ms('--t-slow')); }
+      var finished = MODS.filter(function (m) { if (!m.ready) return false; var q = modProgress(m); return q.done === q.total; }).length;
+      showToast('Module ' + mod.n + ' complete. ' + finished + ' of ' + MODS.length + ' modules done.');
+    }
+  }
+
+  view.addEventListener('click', function (e) {
+    var t = e.target;
+    var done = t.closest('[data-done]');
+    if (done) { toggleStudied(done); return; }
+    var copy = t.closest('.copy-btn');
+    if (copy) {
+      e.preventDefault();
+      var code = copy.closest('.code-block').querySelector('pre').textContent;
+      var ok = function () { copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy'; }, 1400); };
+      var fail = function () { copy.textContent = 'Select and copy manually'; setTimeout(function () { copy.textContent = 'Copy'; }, 2200); };
+      try { navigator.clipboard.writeText(code).then(ok, fail); } catch (err) { fail(); }
+      return;
+    }
+    if (t.closest('.qa-code')) { e.preventDefault(); return; }
+    var chip = t.closest('.qa-tools .chip');
+    if (chip) {
+      var tools = chip.closest('.qa-tools');
+      if (chip.dataset.lvl) tools.querySelectorAll('[data-lvl]').forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
+      else chip.setAttribute('aria-pressed', chip.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
+      applyQaFilter(tools);
+      return;
+    }
+    var tog = t.closest('[data-qa-toggle]');
+    if (tog) {
+      var open = tog.textContent.indexOf('Open') === 0;
+      setOpenNow(tog.closest('.sec').querySelectorAll('details.qa:not(.is-hidden)'), open);
+      tog.textContent = open ? 'Close all answers' : 'Open all answers';
+      return;
+    }
+    var fcLink = t.closest('[data-fc-mod]');
+    if (fcLink) { var f = store.get(K_FC, {}); f.mod = fcLink.dataset.fcMod; store.set(K_FC, f); fcState = null; return; }
+    if (t.closest('#focus-search')) { e.preventDefault(); searchInput.focus(); }
+  });
+
+  // ---------- comparison tables ----------
+  function renderTables(seq) {
+    current = { view: 'tables', mod: null };
+    leaveModule();
+    paintSidebar();
+    swapWhenLoaded(seq, 'tables', 'data/tables.json', 'Loading comparison tables…', 'The tables could not be loaded. Reload the page to try again.', function (tables) {
+      var h = '<div class="tables-view"><header><p class="eyebrow">Revision tool</p><h1>Comparison tables</h1><p class="lede">Every side-by-side comparison from the lessons in one place, each with when to use which option.</p></header>';
+      if (!tables.length) h += '<p class="loading">No comparison tables yet.</p>';
+      MODS.forEach(function (m) {
+        var mine = tables.filter(function (t) { return t.m === m.id; });
+        if (!mine.length) return;
+        h += '<section class="tv-group"><h2>' + m.n + ' &middot; ' + esc(m.title) + '</h2>';
+        mine.forEach(function (t) {
+          h += '<div class="tv-item prose" id="' + t.id + '-all">' + t.html + '<a class="tv-open" href="#' + t.id + '">Open in lesson: ' + esc(t.secTitle) + ' &rarr;</a></div>';
+        });
+        h += '</section>';
+      });
+      view.innerHTML = h + '</div>';
+      document.title = 'Comparison tables · Java Core Handbook';
+      window.scrollTo(0, 0);
+    });
+  }
+
+  // ---------- flashcards ----------
+  var fcState = null;
+  function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var x = a[i]; a[i] = a[j]; a[j] = x; } return a; }
+  function renderFlashcards(seq) {
+    current = { view: 'flashcards', mod: null };
+    leaveModule();
+    paintSidebar();
+    swapWhenLoaded(seq, 'flashcards', 'data/cards.json', 'Loading flashcards…', 'The flashcards could not be loaded. Reload the page to try again.', function (cards) {
+      if (!fcState) {
+        var f = store.get(K_FC, {});
+        fcState = { mod: f.mod || 'all', level: f.level || 'all', hot: !!f.hot, deck: f.deck || 'all', order: null, i: 0, flipped: false };
+      }
+      fcState.cards = cards;
+      buildDeck(false);
+      paintFlashcards();
+      document.title = 'Interview flashcards · Java Core Handbook';
+      window.scrollTo(0, 0);
+    });
+  }
+  function buildDeck(doShuffle) {
+    var s = fcState;
+    var ids = s.cards.filter(function (c) {
+      return (s.mod === 'all' || c.m === s.mod) && (s.level === 'all' || c.level === s.level) && (!s.hot || c.hot) &&
+        (s.deck === 'all' || (s.deck === 'todo' && cardMarks[c.id] !== 'known') || (s.deck === 'again' && cardMarks[c.id] === 'again'));
+    }).map(function (c) { return c.id; });
+    s.order = doShuffle ? shuffle(ids) : ids;
+    s.i = 0; s.flipped = false;
+    store.set(K_FC, { mod: s.mod, level: s.level, hot: s.hot, deck: s.deck });
+  }
+  function currentCard() {
+    var id = fcState.order[fcState.i];
+    return fcState.cards.filter(function (c) { return c.id === id; })[0];
+  }
+  function knownCount() { return fcState.cards.filter(function (c) { return cardMarks[c.id] === 'known'; }).length; }
+  function cardHtml(c) {
+    var s = fcState, mod = modById(c.m);
+    var chips = '<span class="lvl lvl-' + c.level + '">' + c.level + '</span>' + (c.hot ? ' <span class="badge badge-hot">hot</span>' : '') + (c.trap ? ' <span class="badge badge-trap">trap</span>' : '');
+    return '<div class="fc-side"><span>' + (s.flipped ? 'Answer' : 'Question') + ' &middot; ' + mod.n + ' ' + esc(mod.title) + '</span><span>' + chips + '</span></div>' +
+      '<div class="fc-q' + (c.code ? ' has-code' : '') + '">' + c.q + '</div>' + (c.code ? '<div class="fc-code prose">' + c.code + '</div>' : '') +
+      (s.flipped ? '<div class="fc-answer prose">' + c.a + '<div class="fc-src">Study further: ' + c.src + ' &middot; <a href="#' + c.id + '">open in lesson</a></div></div>' : '<div class="fc-hint">Click the card or press Space to see the answer</div>');
+  }
+  // The whole view: first render, filter change, shuffle.
+  function paintFlashcards() {
+    fcSettle();
+    var s = fcState;
+    var opt = function (v, label, cur) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + label + '</option>'; };
+    var chip = function (attr, v, label, on) { return '<button type="button" class="chip" data-' + attr + '="' + v + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + label + '</button>'; };
+    var h = '<div class="flashcards"><header><p class="eyebrow">Revision tool</p><h1>Interview flashcards</h1><p class="lede">Answer out loud first, then flip the card. <span id="fc-known">' + knownCount() + '</span> of ' + s.cards.length + ' cards marked as known.</p></header>' +
+      '<div class="fc-filters"><label class="fc-keys" for="fc-mod">Module</label><select id="fc-mod">' + opt('all', 'All modules', s.mod) +
+      MODS.filter(function (m) { return m.ready && m.counts.cards; }).map(function (m) { return opt(m.id, m.n + ' · ' + esc(m.title), s.mod); }).join('') + '</select>' +
+      chip('fc-level', 'all', 'All levels', s.level === 'all') + chip('fc-level', 'fresher', 'Fresher', s.level === 'fresher') + chip('fc-level', 'junior', 'Junior', s.level === 'junior') + chip('fc-level', 'mid', 'Mid', s.level === 'mid') +
+      chip('fc-hot', '1', 'Hot only', s.hot) +
+      '<label class="fc-keys" for="fc-deck">Show</label><select id="fc-deck">' + opt('all', 'All cards', s.deck) + opt('todo', 'Not yet known', s.deck) + opt('again', 'Marked "review again"', s.deck) + '</select></div>';
+    if (!s.order.length) {
+      h += '<div class="panel">No cards match these filters.</div>';
+    } else {
+      h += '<div class="fc-stage"><div class="fc-scene"><div class="fc-card" id="fc-card" role="button" tabindex="0" aria-label="Flashcard. Press Space to flip."></div></div>' +
+        '<div class="fc-controls"><button type="button" class="btn" data-fc="prev">&larr; Previous</button><span class="fc-pos"></span><button type="button" class="btn" data-fc="next">Next &rarr;</button>' +
+        '<span class="spacer"></span><button type="button" class="btn btn-again" data-fc="again">Review again</button><button type="button" class="btn btn-known" data-fc="known">Got it</button>' +
+        '<button type="button" class="btn" data-fc="shuffle">Shuffle</button></div>' +
+        '<div class="bar fc-progress" aria-hidden="true"><span style="width:0"></span></div>' +
+        '<p class="fc-keys"><kbd>Space</kbd> flip &nbsp; <kbd>&larr;</kbd> <kbd>&rarr;</kbd> move &nbsp; <kbd>1</kbd> review again &nbsp; <kbd>2</kbd> got it</p></div>';
+    }
+    view.innerHTML = h + '</div>';
+    if (s.order.length) paintCard();
+  }
+  // Only the card and the position: the header and filters keep their focus and state.
+  function paintCard() {
+    var card = document.getElementById('fc-card');
+    if (!card) return;
+    var c = currentCard(), mark = cardMarks[c.id];
+    card.innerHTML = cardHtml(c);
+    view.querySelector('[data-fc="again"]').setAttribute('aria-pressed', String(mark === 'again'));
+    view.querySelector('[data-fc="known"]').setAttribute('aria-pressed', String(mark === 'known'));
+    paintDeck();
+  }
+  function paintDeck() {
+    var s = fcState;
+    view.querySelector('.fc-pos').textContent = (s.i + 1) + ' / ' + s.order.length;
+    view.querySelector('.fc-progress > span').style.width = ((s.i + 1) / s.order.length * 100) + '%';
+    document.getElementById('fc-known').textContent = knownCount();
+  }
+
+  // Card motion. Input never queues: the model changes at once and only the picture lags, so a new
+  // action finishes the running one by painting the model, then starts its own.
+  var fcAnim = null, fcTimer = 0, fcPending = null;
+  function fcSettle() {
+    clearTimeout(fcTimer);
+    if (fcAnim) { fcAnim.onfinish = null; fcAnim.cancel(); fcAnim = null; }
+    var card = document.getElementById('fc-card');
+    if (card) card.classList.remove('is-flash-known', 'is-flash-again');
+    var paint = fcPending; fcPending = null;
+    if (paint) paint();
+  }
+  // Out, swap the content while it cannot be read, back in.
+  function fcSwap(card, out, outOpts, back, backOpts) {
+    outOpts.fill = 'forwards';
+    var first = animate(card, out, outOpts);
+    if (!first) { paintCard(); return; }
+    fcAnim = first;
+    fcPending = paintCard;
+    first.onfinish = function () {
+      fcPending = null;
+      paintCard();
+      first.cancel();
+      fcAnim = animate(card, back, backOpts);
+    };
+  }
+  function flipCard(card) {
+    var half = ms('--t-slow') / 2;
+    var turn = function (deg) { return { transform: 'rotateY(' + deg + 'deg)' }; };
+    fcSwap(card, [turn(0), turn(90)], { duration: half, easing: 'ease-in' }, [turn(-90), turn(0)], { duration: half });
+  }
+  function slideCard(card, dir) {
+    var at = function (x, o) { return { transform: 'translateX(' + x + 'px)', opacity: o }; };
+    fcSwap(card, [at(0, 1), at(-24 * dir, 0)], { duration: '--t-fast', easing: '--ease-in-out' }, [at(24 * dir, 0), at(0, 1)], { duration: '--t-base' });
+  }
+  // Got it / Review again: the border says which, then the deck moves on.
+  function markAndSlide(card, mark) {
+    if (!canAnimate()) { paintCard(); return; }
+    card.classList.add('is-flash-' + mark);
+    fcPending = paintCard;
+    fcTimer = setTimeout(function () {
+      fcPending = null;
+      card.classList.remove('is-flash-' + mark);
+      slideCard(card, 1);
+    }, ms('--t-base'));
+  }
+
+  function fcAction(a) {
+    var s = fcState; if (!s || current.view !== 'flashcards' || !view.querySelector('.flashcards')) return;
+    fcSettle();
+    var n = s.order.length, move = null;
+    if (a === 'shuffle') { buildDeck(true); paintFlashcards(); return; }
+    if (!n) return;
+    if (a === 'flip') { s.flipped = !s.flipped; move = flipCard; }
+    else if (a === 'next') { s.i = (s.i + 1) % n; s.flipped = false; move = function (c) { slideCard(c, 1); }; }
+    else if (a === 'prev') { s.i = (s.i - 1 + n) % n; s.flipped = false; move = function (c) { slideCard(c, -1); }; }
+    else if (a === 'again' || a === 'known') {
+      var id = s.order[s.i];
+      if (cardMarks[id] === a) delete cardMarks[id]; else cardMarks[id] = a;
+      store.set(K_CARDS, cardMarks);
+      recordActivity('c:' + id, cardMarks[id] === 'known');
+      if (cardMarks[id]) { s.i = (s.i + 1) % n; s.flipped = false; move = function (c) { markAndSlide(c, a); }; }
+      else move = paintCard;   // taking a mark back is quiet
+    }
+    var card = document.getElementById('fc-card');
+    if (move) move(card);
+    card.focus({ preventScroll: true });
+  }
+  view.addEventListener('click', function (e) {
+    if (current.view !== 'flashcards' || !fcState) return;
+    var b = e.target.closest('[data-fc]');
+    if (b) { fcAction(b.dataset.fc); return; }
+    var lv = e.target.closest('[data-fc-level]');
+    if (lv) { fcState.level = lv.dataset.fcLevel; buildDeck(false); paintFlashcards(); return; }
+    if (e.target.closest('[data-fc-hot]')) { fcState.hot = !fcState.hot; buildDeck(false); paintFlashcards(); return; }
+    if (e.target.closest('#fc-card') && !e.target.closest('a, .fc-code') && !(fcState.flipped && e.target.closest('.fc-answer'))) fcAction('flip');
+  });
+  view.addEventListener('change', function (e) {
+    if (current.view !== 'flashcards' || !fcState) return;
+    if (e.target.id === 'fc-mod') { fcState.mod = e.target.value; buildDeck(false); paintFlashcards(); }
+    if (e.target.id === 'fc-deck') { fcState.deck = e.target.value; buildDeck(false); paintFlashcards(); }
+  });
+
+  // ---------- search ----------
+  var searchInput = document.getElementById('search-input');
+  var resultsBox = document.getElementById('search-results');
+  var searchData = null, activeIdx = -1, hits = [];
+  // the full placeholder is cut off mid-word on a phone
+  if (window.matchMedia && window.matchMedia('(max-width: 700px)').matches) searchInput.placeholder = 'Search';
+  function tokens(q) { return q.toLowerCase().split(/[^a-z0-9_.]+/).filter(function (t) { return t.length > 1; }); }
+  function prepare(records) {
+    records.forEach(function (r) {
+      r._title = r.title.toLowerCase();
+      r._heads = (r.heads || []).join(' \n ').toLowerCase();
+      r._text = r.text.toLowerCase();
+    });
+    return records;
+  }
+  function highlight(text, toks) {
+    var out = esc(text);
+    toks.forEach(function (t) {
+      out = out.replace(new RegExp('(' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi'), '<mark>$1</mark>');
+    });
+    return out;
+  }
+  function runSearch() {
+    var q = searchInput.value.trim(), toks = tokens(q);
+    if (!toks.length) { closeResults(); return; }
+    if (!searchData) { showResults('<div class="sr-empty">Loading the search index…</div>'); return; }
+    hits = [];
+    searchData.forEach(function (r) {
+      var score = 0;
+      for (var i = 0; i < toks.length; i++) {
+        var t = toks[i], inTitle = r._title.indexOf(t) >= 0, inHeads = r._heads.indexOf(t) >= 0, pos = r._text.indexOf(t);
+        if (!inTitle && !inHeads && pos < 0) return;
+        score += (inTitle ? 12 : 0) + (inHeads ? 5 : 0);
+        var n = 0; while (pos >= 0 && n < 6) { n++; pos = r._text.indexOf(t, pos + t.length); }
+        score += n;
+      }
+      if (r._title.indexOf(q.toLowerCase()) >= 0) score += 10;
+      hits.push({ r: r, score: score });
+    });
+    hits.sort(function (a, b) { return b.score - a.score; });
+    var secs = hits.filter(function (h) { return h.r.kind === 'section'; }).slice(0, 7);
+    var qas = hits.filter(function (h) { return h.r.kind === 'qa'; }).slice(0, 6);
+    hits = secs.concat(qas);
+    if (!hits.length) { showResults('<div class="sr-empty">Nothing found for &ldquo;' + esc(q) + '&rdquo;. Try a class or method name, such as HashMap or computeIfAbsent.</div>'); return; }
+    var h = '', idx = 0;
+    var item = function (hit) {
+      var r = hit.r, mod = modById(r.m), p = r._text.indexOf(toks[0]);
+      var start = Math.max(0, p - 60), snip = (start > 0 ? '…' : '') + r.text.slice(start, start + 170) + '…';
+      return '<a class="sr-item" role="option" data-idx="' + (idx++) + '" href="#' + r.id + '"><div class="sr-title">' + highlight(r.title, toks) + '<span class="sr-where">' + mod.n + ' ' + esc(mod.title) + '</span></div><div class="sr-snip">' + highlight(snip, toks) + '</div></a>';
+    };
+    if (secs.length) h += '<div class="sr-group">Lessons</div>' + secs.map(item).join('');
+    if (qas.length) h += '<div class="sr-group">Interview questions</div>' + qas.map(item).join('');
+    showResults(h);
+  }
+  function showResults(html) { resultsBox.innerHTML = html; resultsBox.hidden = false; searchInput.setAttribute('aria-expanded', 'true'); activeIdx = -1; }
+  function closeResults() { resultsBox.hidden = true; searchInput.setAttribute('aria-expanded', 'false'); activeIdx = -1; }
+  function setActive(i) {
+    var items = resultsBox.querySelectorAll('.sr-item');
+    if (!items.length) return;
+    activeIdx = (i + items.length) % items.length;
+    items.forEach(function (it, k) { it.classList.toggle('is-active', k === activeIdx); });
+    items[activeIdx].scrollIntoView({ block: 'nearest' });
+  }
+  searchInput.addEventListener('focus', function () {
+    if (!searchData) load('data/search.json').then(function (d) { searchData = prepare(d); if (document.activeElement === searchInput) runSearch(); })
+      .catch(function () { showResults('<div class="sr-empty">The search index could not be loaded. Reload the page to try again.</div>'); });
+    else runSearch();
+  });
+  searchInput.addEventListener('input', runSearch);
+  searchInput.addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); setActive(activeIdx + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(activeIdx - 1); }
+    else if (e.key === 'Enter') {
+      var items = resultsBox.querySelectorAll('.sr-item');
+      var pick = items[activeIdx >= 0 ? activeIdx : 0];
+      if (pick) { e.preventDefault(); location.hash = pick.getAttribute('href'); closeResults(); searchInput.blur(); }
+    } else if (e.key === 'Escape') { closeResults(); searchInput.blur(); }
+  });
+  resultsBox.addEventListener('click', function (e) { if (e.target.closest('.sr-item')) { closeResults(); searchInput.blur(); } });
+  document.addEventListener('click', function (e) { if (!e.target.closest('.search')) closeResults(); });
+
+  document.addEventListener('keydown', function (e) {
+    var typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target.tagName || '')) || e.target.isContentEditable;
+    if ((e.key === '/' && !typing) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) { e.preventDefault(); searchInput.focus(); searchInput.select(); return; }
+    if (typing || current.view !== 'flashcards' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === ' ') { if (e.target.closest && e.target.closest('button, a, summary') && !e.target.closest('#fc-card')) return; e.preventDefault(); fcAction('flip'); }
+    else if (e.key === 'ArrowRight') fcAction('next');
+    else if (e.key === 'ArrowLeft') fcAction('prev');
+    else if (e.key === '1') fcAction('again');
+    else if (e.key === '2') fcAction('known');
+  });
+
+  // ---------- router (plain #name hashes only) ----------
+  function route() {
+    var h = decodeURIComponent(location.hash.replace(/^#/, ''));
+    if (h === 'view') { view.focus(); return; }   // the "Skip to content" link, not a page
+    var seq = ++navSeq;
+    if (vt) vt.skipTransition();   // the latest navigation wins
+    fcSettle();
+    if (h === 'flashcards') return renderFlashcards(seq);
+    if (h === 'tables') return renderTables(seq);
+    var m = /^(m\d\d)(-.+)?$/.exec(h), mod = m && modById(m[1]);
+    if (mod && mod.ready) return renderModule(seq, mod, h);
+    renderHome(seq);
+  }
+  window.addEventListener('hashchange', route);
+  paintOverall();
+  route();
+})();
