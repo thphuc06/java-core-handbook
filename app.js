@@ -154,6 +154,7 @@
     function update() {
       if (seq !== navSeq) return;
       var before = view.getBoundingClientRect().top;
+      clearRail();   // inside the swap, so the outgoing picture still has its own layout
       try { paint(); shownKey = key; } catch (e) { if (onError) onError(); else throw e; }
       // the outgoing picture stays where it was on screen even though the page has scrolled
       if (vt) document.documentElement.style.setProperty('--vt-shift', (before - view.getBoundingClientRect().top) + 'px');
@@ -173,12 +174,14 @@
   function swapWhenLoaded(seq, key, path, loading, failed, paint) {
     var slow = setTimeout(function () {
       if (seq !== navSeq) return;
+      clearRail();
       view.innerHTML = '<p class="loading">' + loading + '</p>';
       shownKey = 'loading';
     }, 150);
     function fail() {
       clearTimeout(slow);
       if (seq !== navSeq) return;
+      clearRail();
       view.innerHTML = '<p class="load-error">' + failed + '</p>';
       shownKey = 'error';
     }
@@ -358,6 +361,9 @@
     var num = view.querySelector('.count'), bar = view.querySelector('.home-status .bar > span');
     var dur = ms('--t-bar'), t0 = null;
     animate(bar, [{ width: '0%' }, { width: bar.style.width }], { duration: '--t-bar' });
+    view.querySelectorAll('.ring-arc').forEach(function (arc) {
+      animate(arc, [{ strokeDashoffset: arc.getAttribute('data-part') }, { strokeDashoffset: 0 }], { duration: '--t-bar', fill: 'backwards' });
+    });
     num.textContent = '0';
     var tick = function (now) {
       if (t0 === null) t0 = now;
@@ -371,6 +377,78 @@
       animate(d, [{ opacity: 0 }, { opacity: 1 }], { delay: i * 20, fill: 'backwards' });
     });
   }
+  // The learning path: a heading before the first module of each stage.
+  var STAGES = { m00: 'Platform', m01: 'Language basics', m04: 'Objects and design', m07: 'Errors and collections',
+    m09: 'Functional and concurrent code', m11: 'Libraries and databases' };
+  function isComplete(m) { if (!m.ready) return false; var p = modProgress(m); return p.done === p.total; }
+  // Where to carry on: the module last read, unless it is finished.
+  function currentStation() {
+    var open = function (m) { return m.ready && !isComplete(m); };
+    var last = lastSeen && modById(lastSeen.mod);
+    return last && open(last) ? last : MODS.filter(open)[0] || null;
+  }
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+  // The number (or a check) inside a ring that shows the share of sections studied.
+  function ringHtml(m, p, complete) {
+    var part = p.total ? p.done / p.total : 0;
+    return '<span class="station-mark"><svg viewBox="0 0 44 44" aria-hidden="true"><circle class="ring-track" cx="22" cy="22" r="20.5"/>' +
+      (part ? '<circle class="ring-arc" cx="22" cy="22" r="20.5" pathLength="1" stroke-dasharray="' + part + ' 1" data-part="' + part + '" transform="rotate(-90 22 22)"/>' : '') +
+      (complete ? '<path class="ring-check" d="M14.5 22.5l5 5 10-10.5"/></svg>' : '</svg><span class="station-n">' + m.n + '</span>') + '</span>';
+  }
+  function pathHtml() {
+    // "Start" only makes sense at the head of the path with nothing studied yet
+    var cur = currentStation(), flag = !overallProgress().done && cur === MODS[0] ? 'Start here' : 'Continue here';
+    return MODS.map(function (m, i) {
+      var p = m.ready ? modProgress(m) : { done: 0, total: 0 }, complete = isComplete(m), c = m.counts;
+      var cls = 'station' + (complete ? ' is-done' : '') + (m === cur ? ' is-current' : '') + (i && isComplete(MODS[i - 1]) ? ' from-done' : '');
+      var meta = m.ready ? [plural(c.sections, 'section'), 'about ' + Math.round(c.minutes / 60 * 10) / 10 + ' h', plural(c.diagrams, 'diagram'),
+        plural(c.tables, 'table'), plural(c.cards, 'interview Q&amp;A')].map(function (t) { return '<span>' + t + '</span>'; }).join(' &middot; ') : '';
+      var count = !m.ready ? 'Not written yet' : complete ? '<span class="is-complete">Complete</span>' : p.done + ' / ' + p.total + ' studied';
+      var tag = m.ready ? 'a' : 'div';
+      return '<li class="' + cls + '">' + (STAGES[m.id] ? '<h3 class="stage">' + STAGES[m.id] + '</h3>' : '') +
+        '<' + tag + ' class="station-link"' + (m.ready ? ' href="#' + m.id + '"' : '') + '>' + ringHtml(m, p, complete) +
+        '<div class="station-body"><div class="station-head"><div><h4>' + esc(m.title) + '</h4>' + (m === cur ? ' <span class="station-flag">' + flag + '</span>' : '') + '</div>' +
+        '<span class="station-count">' + count + '</span></div><p class="station-sum">' + esc(m.summary) + '</p>' +
+        (meta ? '<p class="station-meta">' + meta + '</p>' : '') + '</div></' + tag + '></li>';
+    }).join('');
+  }
+
+  // One interview question per local day; "Another question" walks on from there until the day changes.
+  var qDay = null, qStep = 0;
+  function gcd(a, b) { return b ? gcd(b, a % b) : a; }
+  function dailyQuestion() {
+    var list = manifest.daily || [], d = new Date();
+    var day = Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5);
+    if (day !== qDay) { qDay = day; qStep = 0; }
+    // the list is in module order: a stride that shares no factor with its length mixes the modules
+    var stride = 53; while (list.length > 1 && gcd(stride, list.length) !== 1) stride++;
+    return list[((day + qStep) * stride) % list.length];
+  }
+  function questionHtml(q) {
+    var m = modById(q.m);
+    return '<span class="lvl lvl-' + q.level + '">' + q.level + '</span><p class="qotd-q">' + q.q + '</p><p class="qotd-mod">' + m.n + ' ' + esc(m.title) + '</p>';
+  }
+  function questionPanel() {
+    var q = dailyQuestion();
+    if (!q) return '';
+    return '<section class="tint qotd"><h2 class="home-label">Interview question of the day</h2><div class="qotd-body" aria-live="polite">' + questionHtml(q) + '</div>' +
+      '<div class="qotd-actions"><button type="button" class="btn" data-q-open="' + q.id + '">See the answer</button>' +
+      '<button type="button" class="text-btn" data-q-next>Another question</button></div></section>';
+  }
+  function nextQuestion() {
+    dailyQuestion();   // resets the step first if midnight has passed
+    qStep++;
+    var q = dailyQuestion();
+    view.querySelector('.qotd-body').innerHTML = questionHtml(q);
+    view.querySelector('[data-q-open]').dataset.qOpen = q.id;
+  }
+  var LEGEND = [['accent', 'Key idea', 'The mental model to keep for the section.'],
+    ['hot', 'Interviewers ask this', 'What is usually asked here and what a strong answer contains.'],
+    ['bad', 'Gotcha', 'Surprising behaviour and common wrong answers.'],
+    ['good', 'Spring connection', 'Where the concept shows up in Spring, JPA or Hibernate.'],
+    ['alt', 'Comparison', 'Side-by-side table with when to use each option.'],
+    ['alt', 'Java 21+', 'A badge with the release that introduced a feature.']];
+
   function paintHome() {
     var ready = MODS.filter(function (m) { return m.ready; });
     var p = overallProgress(), cards = 0, tables = 0;
@@ -378,43 +456,73 @@
     var cont = lastSeen && modById(lastSeen.mod) && modById(lastSeen.mod).ready
       ? '<a class="btn btn-primary" href="#' + lastSeen.id + '">Continue: ' + esc(lastSeen.title) + '</a>'
       : (ready.length ? '<a class="btn btn-primary" href="#' + ready[0].id + '">Start with ' + esc(ready[0].title) + '</a>' : '');
-    var h = '<div class="home">' +
-      '<header class="home-head"><p class="eyebrow">Java 21 &middot; core to interview-ready</p><h1>Java Core Handbook</h1>' +
-      '<p class="lede">Every Java Core topic explained once, down to how it works inside, with comparison tables, draw.io diagrams and the interview questions that come with it.</p></header>' +
-      '<div class="home-status">' +
-      '<section class="panel"><h2>Your progress</h2><div class="status-num"><span class="count">' + p.done + '</span><small>of ' + p.total + ' sections studied</small></div>' +
-      '<div class="bar" style="margin-top:10px"><span style="width:' + pct(p.done, p.total) + '%"></span></div>' +
-      activityRow() +
-      '<div class="status-actions">' + cont + '</div></section>' +
-      '<section class="panel"><h2>Revision tools</h2><div class="tool-links">' +
+    view.innerHTML = '<div class="home">' +
+      '<div class="home-top"><header class="home-head"><h1>Java Core Handbook</h1>' +
+      '<p class="lede">Every Java Core topic explained once, down to how it works inside, with comparison tables, draw.io diagrams and the interview questions that come with it.</p>' +
+      '<div class="status-actions">' + cont + '</div></header>' +
+      '<section class="tint home-status"><h2 class="home-label">Your progress</h2><div class="status-num"><span class="count">' + p.done + '</span><small>of ' + p.total + ' sections studied</small></div>' +
+      '<div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div>' + activityRow() + '</section></div>' +
+      '<div class="home-grid"><section class="path"><h2>Learning path</h2><ol class="stations">' + pathHtml() + '</ol></section>' +
+      '<div class="home-side">' + questionPanel() +
+      '<section><h2 class="home-label">Revision tools</h2><div class="tool-links">' +
       '<a class="tool-link" href="#flashcards">Interview flashcards <span>' + cards + ' cards</span></a>' +
       '<a class="tool-link" href="#tables">Comparison tables <span>' + tables + ' tables</span></a>' +
-      '<a class="tool-link" href="#home" id="focus-search">Search everything <span>press /</span></a>' +
-      '</div></section></div>' +
-      '<section class="home-section"><h2>How a lesson is marked up</h2><div class="legend">' +
-      '<div class="legend-item" style="--c:var(--accent)"><b>Key idea</b>The mental model to keep for the section.</div>' +
-      '<div class="legend-item" style="--c:var(--hot)"><b>Interviewers ask this</b>What is usually asked here and what a strong answer contains.</div>' +
-      '<div class="legend-item" style="--c:var(--bad)"><b>Gotcha</b>Surprising behaviour and common wrong answers.</div>' +
-      '<div class="legend-item" style="--c:var(--good)"><b>Spring connection</b>Where the concept shows up in Spring, JPA or Hibernate.</div>' +
-      '<div class="legend-item" style="--c:var(--alt)"><b>Comparison</b>Side-by-side table with when to use each option.</div>' +
-      '<div class="legend-item" style="--c:var(--alt)"><b>Java 21+</b>A badge with the release that introduced a feature.</div>' +
-      '</div></section>' +
-      '<section class="home-section"><h2>Modules <span class="side-count">' + ready.length + ' of ' + MODS.length + ' written</span></h2><div class="mod-cards">';
-    MODS.forEach(function (m) {
-      if (!m.ready) {
-        h += '<div class="mod-card is-soon"><div class="mod-card-num">' + m.n + '</div><div><h3>' + esc(m.title) + '</h3><p>' + esc(m.summary) + '</p></div><div class="mod-card-side">Not written yet</div></div>';
-        return;
-      }
-      var mp = modProgress(m), c = m.counts;
-      h += '<a class="mod-card" href="#' + m.id + '"><div class="mod-card-num">' + m.n + '</div><div><h3>' + esc(m.title) + '</h3><p>' + esc(m.summary) + '</p>' +
-        '<div class="mod-card-meta">' + c.sections + ' sections &middot; about ' + Math.round(c.minutes / 60 * 10) / 10 + ' h &middot; ' + c.diagrams + ' diagrams &middot; ' + c.tables + ' tables &middot; ' + c.cards + ' interview Q&amp;As</div></div>' +
-        '<div class="mod-card-side">' + (mp.done === mp.total ? '<span class="is-complete">Complete</span>' : mp.done + ' / ' + mp.total + ' studied') + '<div class="bar"><span style="width:' + pct(mp.done, mp.total) + '%"></span></div></div></a>';
-    });
-    view.innerHTML = h + '</div></section></div>';
+      '<a class="tool-link" href="#home" id="focus-search">Search everything <span>press /</span></a></div></section>' +
+      '<section><h2 class="home-label">How a lesson is marked up</h2><ul class="legend">' +
+      LEGEND.map(function (l) { return '<li style="--c:var(--' + l[0] + ')"><b>' + l[1] + '</b>' + l[2] + '</li>'; }).join('') +
+      '</ul></section></div></div></div>';
     document.title = 'Java Core Handbook';
     window.scrollTo(0, 0);
     introHome(p.done);
   }
+
+  // ---------- "On this page" rail (module pages; CSS shows it on wide screens only) ----------
+  var layout = document.getElementById('layout'), rail = document.getElementById('rail');
+  var railSec = null, railHeads = [];
+  function clearRail() { layout.classList.remove('has-rail'); rail.innerHTML = ''; railSec = null; railHeads = []; }
+  function paintRail(mod) {
+    var corner = mod.sections.filter(function (s) { return s.kind === 'interview'; })[0];
+    rail.innerHTML = '<h2 class="rail-title">On this page</h2><ul class="rail-list"></ul>' +
+      '<h2 class="rail-title">Practise this module</h2><ul class="rail-links">' +
+      (mod.counts.cards ? '<li><a href="#flashcards" data-fc-mod="' + mod.id + '">Flashcards (' + mod.counts.cards + ')</a></li>' : '') +
+      (corner ? '<li><a href="#' + corner.id + '">Interview Corner</a></li>' : '') + '</ul>';
+    layout.classList.add('has-rail');
+  }
+  function headingText(h) {
+    var copy = h.cloneNode(true);
+    copy.querySelectorAll('.badge').forEach(function (b) { b.remove(); });
+    return copy.textContent.trim();
+  }
+  // The H3s of one section, or its title when it has none. Replaced only when the section changes.
+  function paintRailList(id, fade) {
+    var sec = document.getElementById(id), list = rail.querySelector('.rail-list');
+    if (!sec || !list || id === railSec) return;
+    railSec = id;
+    var heads = Array.prototype.slice.call(sec.querySelectorAll('.prose h3'));
+    railHeads = heads.length ? heads : [sec];
+    var held = list.contains(document.activeElement);
+    list.innerHTML = railHeads.map(function (h, i) {
+      return '<li><button type="button" class="rail-item" data-head="' + i + '">' + esc(headingText(h === sec ? sec.querySelector('h2') : h)) + '</button></li>';
+    }).join('');
+    if (held) list.querySelector('button').focus({ preventScroll: true });
+    if (!fade) return;   // first paint: nothing to reset or fade
+    rail.scrollTop = 0;
+    animate(list, [{ opacity: 0 }, { opacity: 1 }], { duration: '--t-fast' });
+  }
+  rail.addEventListener('click', function (e) {
+    var item = e.target.closest('[data-head]');
+    if (item) {   // scroll only: heading ids are not routes, so the hash stays as it is
+      var target = railHeads[item.dataset.head], d = target.closest('details');
+      if (d) setOpenNow([d], true);
+      target.scrollIntoView();
+      playVisibleFigures();
+      return;
+    }
+    var a = e.target.closest('a');
+    if (!a) return;
+    if (a.dataset.fcMod) pickCards(a.dataset.fcMod);
+    else if (a.getAttribute('href') === location.hash) { e.preventDefault(); goTo(location.hash.slice(1)); }   // no hashchange would fire
+  });
 
   // ---------- module ----------
   var spy = null;
@@ -454,6 +562,9 @@
       view.innerHTML = h + '</article>';
       document.title = mod.title + ' · Java Core Handbook';
       view.querySelectorAll('[data-qa-tools]').forEach(applyQaFilter);
+      var at = anchor && document.getElementById(anchor), inSec = at && at.closest('.sec');
+      paintRail(mod);
+      paintRailList(inSec ? inSec.id : sections[0].id);
       startSpy(mod);
       goTo(anchor);
       watchFigures();
@@ -479,14 +590,15 @@
   function startSpy(mod) {
     if (spy) spy.disconnect();
     if (!('IntersectionObserver' in window)) return;
+    var inBand = {};
     spy = new IntersectionObserver(function (entries) {
-      entries.forEach(function (en) {
-        if (!en.isIntersecting) return;
-        var id = en.target.id;
-        if (id !== activeSec) { activeSec = id; applyActive(true); }
-        var s = mod.sections.filter(function (x) { return x.id === id; })[0];
-        if (s) { lastSeen = { id: id, title: s.title, mod: mod.id }; store.set(K_LAST, lastSeen); }
-      });
+      entries.forEach(function (en) { inBand[en.target.id] = en.isIntersecting; });
+      // the lowest section inside the reading band; when the band holds none, the last one stays
+      var s = mod.sections.filter(function (x) { return inBand[x.id]; }).pop();
+      if (!s) return;
+      if (s.id !== activeSec) { activeSec = s.id; applyActive(true); paintRailList(s.id, true); }
+      lastSeen = { id: s.id, title: s.title, mod: mod.id };
+      store.set(K_LAST, lastSeen);
     }, { rootMargin: '-15% 0px -70% 0px' });
     view.querySelectorAll('.sec').forEach(function (s) { spy.observe(s); });
   }
@@ -568,7 +680,10 @@
       return;
     }
     var fcLink = t.closest('[data-fc-mod]');
-    if (fcLink) { var f = store.get(K_FC, {}); f.mod = fcLink.dataset.fcMod; store.set(K_FC, f); fcState = null; return; }
+    if (fcLink) { pickCards(fcLink.dataset.fcMod); return; }
+    var ask = t.closest('[data-q-open]');
+    if (ask) { location.hash = ask.dataset.qOpen; return; }
+    if (t.closest('[data-q-next]')) { nextQuestion(); return; }
     if (t.closest('#focus-search')) { e.preventDefault(); searchInput.focus(); }
   });
 
@@ -597,6 +712,8 @@
 
   // ---------- flashcards ----------
   var fcState = null;
+  // "Practise" links open the deck with their module already chosen.
+  function pickCards(modId) { var f = store.get(K_FC, {}); f.mod = modId; store.set(K_FC, f); fcState = null; }
   function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var x = a[i]; a[i] = a[j]; a[j] = x; } return a; }
   function renderFlashcards(seq) {
     current = { view: 'flashcards', mod: null };
