@@ -11,6 +11,7 @@
   --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --topbar-h: 56px; --sidebar-w: 300px; --rail-w: 260px; --shell: 1640px;
+  --page: 960px;     /* the reading column: text, tables, code and figures share both edges */
   /* motion */
   --t-fast: 120ms;   /* hover, press, small state */
   --t-base: 200ms;   /* most UI changes */
@@ -42,9 +43,9 @@ code, pre, kbd { font-family: var(--font-mono); font-variant-ligatures: none; }
 /* ---------- top bar ---------- */
 .topbar { position: sticky; top: 0; z-index: 30; height: var(--topbar-h); background: var(--surface); border-bottom: 1px solid var(--line); }
 .topbar-in { display: flex; align-items: center; gap: 16px; height: 100%; max-width: var(--shell); margin: 0 auto; padding: 0 20px; }
-.icon-btn { display: none; align-items: center; justify-content: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.icon-btn { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 /* a minimum, never a fixed width: the web fonts may set the brand wider than the sidebar */
-.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); flex: none; min-width: calc(var(--sidebar-w) - 20px); white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); flex: none; min-width: calc(var(--sidebar-w) - 72px); white-space: nowrap; }
 .brand > * { flex: none; }
 .brand-mark { font: 700 15px var(--font-mono); color: var(--surface); background: var(--accent); border-radius: 7px; padding: 4px 7px; letter-spacing: -1px; }
 .brand-name { font: 700 17px var(--font-display); }
@@ -76,7 +77,7 @@ code, pre, kbd { font-family: var(--font-mono); font-variant-ligatures: none; }
 .layout { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); align-items: start; max-width: var(--shell); margin-inline: auto; }
 .sidebar { position: sticky; top: var(--topbar-h); height: calc(100vh - var(--topbar-h)); overflow-y: auto; padding: 16px 12px 40px; border-right: 1px solid var(--line); background: var(--surface); font-size: 14px; }
 .view { min-width: 0; padding: 36px clamp(16px, 4vw, 56px) 96px; outline: none; overflow-x: clip; }
-.view > * { max-width: 960px; margin-inline: auto; }
+.view > * { max-width: var(--page); margin-inline: auto; }
 .view > .home { max-width: 1240px; }
 .scrim { position: fixed; inset: var(--topbar-h) 0 0 0; background: rgb(8 12 20 / .45); z-index: 19;
   transition: opacity var(--t-base) var(--ease-out), display var(--t-base) allow-discrete; }
@@ -129,6 +130,18 @@ a.mod-row:hover { background: var(--surface-2); color: var(--ink); }
   .layout.has-rail { grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--rail-w); }
   .layout.has-rail .view { padding-inline: clamp(24px, 2.6vw, 48px); }
   .layout.has-rail .rail { display: block; }
+}
+
+/* ---------- module list hidden (wide screens; small ones use the drawer) ---------- */
+@media (min-width: 981px) {
+  .layout.nav-hidden { --page: 1020px; grid-template-columns: minmax(0, 1fr); }
+  .layout.nav-hidden .sidebar { display: none; }
+}
+/* the freed space goes to the outline, and the reading column sits in the middle */
+@media (min-width: 1200px) {
+  .layout.nav-hidden.has-rail { grid-template-columns: minmax(0, 1fr) minmax(0, 1116px) minmax(var(--rail-w), 1fr); }
+  .layout.nav-hidden.has-rail .view { grid-column: 2; padding-inline: clamp(24px, 2.6vw, 48px); }
+  .layout.nav-hidden.has-rail .rail { display: block; grid-column: 3; width: var(--rail-w); }
 }
 
 /* ---------- shared bits ---------- */
@@ -262,6 +275,7 @@ a.track-card:hover h2 { color: var(--accent-ink); }
 
 /* ---------- module ---------- */
 .mod-head { padding-bottom: 24px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+.mod-head .lede { max-width: none; }
 .mod-head h1 { font-size: clamp(28px, 4vw, 40px); letter-spacing: -.02em; }
 .mod-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 16px; font: 500 12.5px var(--font-mono); color: var(--ink-2); }
 .mod-meta span { white-space: nowrap; }
@@ -284,7 +298,8 @@ a.track-card:hover h2 { color: var(--accent-ink); }
 .next-link { font-size: 14px; font-weight: 500; text-decoration: none; }
 
 /* ---------- prose ---------- */
-.prose > p, .prose > ul, .prose > ol, .prose > blockquote { max-width: 72ch; }
+/* the lines are long on wide screens: slightly larger text keeps them easy to follow */
+@media (min-width: 1100px) { .prose { font-size: 17px; line-height: 1.7; } }
 .prose p { margin: 0 0 14px; }
 .prose ul, .prose ol { margin: 0 0 14px; padding-left: 22px; }
 .prose li { margin: 4px 0; }
@@ -326,7 +341,7 @@ td:first-child code, th:first-child code { overflow-wrap: break-word; }
 .diagram figcaption { font-size: 13px; color: var(--ink-2); margin-top: 8px; text-align: center; }
 .diagram-missing { color: var(--ink-2); font: 500 13px var(--font-mono); padding: 24px; }
 
-.callout { margin: 0 0 16px; padding: 12px 16px 2px; border-radius: 10px; border: 1px solid var(--line); border-left: 4px solid var(--c); background: var(--c-soft); max-width: 78ch; }
+.callout { margin: 0 0 16px; padding: 12px 16px 2px; border-radius: 10px; border: 1px solid var(--line); border-left: 4px solid var(--c); background: var(--c-soft); }
 .callout-label { font: 600 11.5px var(--font-body); letter-spacing: .08em; text-transform: uppercase; color: var(--c); }
 .callout-title { font-weight: 600; margin: 2px 0 6px; }
 .callout .code-block, .callout .table-wrap { background: var(--surface); }
@@ -367,7 +382,6 @@ details.qa[open] { border-color: var(--accent); }
 .qa-a { padding: 4px 16px 2px 38px; border-top: 1px solid var(--line); padding-top: 12px; }
 .qa-src { padding: 0 16px 12px 38px; font-size: 13px; color: var(--ink-2); }
 details.qa.is-hidden { display: none; }
-.prose > details.qa, .prose > .qa-tools { max-width: none; }
 
 /* ---------- flashcards ---------- */
 .fc-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 22px 0 18px; }
@@ -446,7 +460,6 @@ details.qa.is-hidden { display: none; }
 
 /* ---------- small screens ---------- */
 @media (max-width: 980px) {
-  .icon-btn { display: inline-flex; }
   .brand { min-width: 0; }
   .brand-name { display: none; }
   .layout { grid-template-columns: minmax(0, 1fr); }

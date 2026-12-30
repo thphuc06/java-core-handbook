@@ -383,12 +383,48 @@
     if (r.top < box.top) sidebar.scrollTop -= box.top - r.top + 8;
     else if (r.bottom > box.bottom) sidebar.scrollTop += r.bottom - box.bottom + 8;
   }
+  // One button, two jobs: on small screens it opens the drawer, on wide ones it hides the list for good.
+  var K_NAV = 'jch.nav.v1', WIDE = window.matchMedia('(min-width: 981px)');
+  var shell = document.getElementById('layout'), navHidden = store.get(K_NAV, null) === 'hidden';
+  function paintMenuBtn() {
+    var open = WIDE.matches ? !navHidden : sidebar.classList.contains('is-open');
+    menuBtn.setAttribute('aria-expanded', String(open));
+    var label = (open ? 'Hide' : 'Show') + ' the module list';
+    menuBtn.setAttribute('aria-label', label);
+    menuBtn.title = label;
+  }
   function setMenu(open) {
     sidebar.classList.toggle('is-open', open);
     scrim.hidden = !open;
-    menuBtn.setAttribute('aria-expanded', String(open));
+    paintMenuBtn();
   }
-  menuBtn.addEventListener('click', function () { setMenu(!sidebar.classList.contains('is-open')); });
+  function setNavHidden(hidden) {
+    // the text reflows: keep the block being read where it is
+    var top = document.querySelector('.topbar').offsetHeight, anchor = null;
+    if (window.scrollY > 0) {
+      view.querySelectorAll('.prose > *, .sec-head, .mod-head > *').forEach(function (el) {
+        if (!anchor && el.getBoundingClientRect().bottom > top + 8) anchor = el;
+      });
+    }
+    var before = anchor && anchor.getBoundingClientRect().top;
+    navHidden = hidden;
+    store.set(K_NAV, hidden ? 'hidden' : 'shown');
+    shell.classList.toggle('nav-hidden', hidden);
+    if (anchor) window.scrollBy({ top: anchor.getBoundingClientRect().top - before, behavior: 'instant' });
+    if (!hidden) {   // positions could not be measured while the list was hidden
+      var ink = sidebar.querySelector('.sec-ink');
+      if (ink) ink.hidden = true;
+      applyActive(true);
+    }
+    paintMenuBtn();
+  }
+  shell.classList.toggle('nav-hidden', navHidden);
+  paintMenuBtn();
+  WIDE.addEventListener('change', function () { setMenu(false); });
+  menuBtn.addEventListener('click', function () {
+    if (WIDE.matches) setNavHidden(!navHidden);
+    else setMenu(!sidebar.classList.contains('is-open'));
+  });
   scrim.addEventListener('click', function () { setMenu(false); });
   sidebar.addEventListener('click', function (e) { if (e.target.closest('a')) setMenu(false); });
 
