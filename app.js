@@ -224,12 +224,13 @@
     });
   }
 
-  // How far in a page is: the hub, a track, its modules in order. Decides which side the next page enters from.
+  // How far in a page is: the hub, a track, its modules in order, the sections of each. Decides which side the next page enters from.
   function depth(key) {
     if (key === 'home') return 0;
     if (trackById(key)) return 1;
-    var at = MODS.indexOf(modById(key));
-    return at < 0 ? null : 2 + at;
+    var mod = modById(String(key).slice(0, 3));
+    if (!mod) return null;
+    return 2 + MODS.indexOf(mod) * 100 + mod.sections.map(function (s) { return s.id; }).indexOf(key) + 1;
   }
   // A clicked station or ticket hands its title over to the page it opens.
   var titleFrom = null;
@@ -246,7 +247,8 @@
     function update() {
       if (seq !== navSeq) return;
       var before = view.getBoundingClientRect().top;
-      clearRail();   // inside the swap, so the outgoing picture still has its own layout
+      // inside the swap, so the outgoing picture still has its own layout; within a module the marks stay
+      if (!railMod || String(key).slice(0, 3) !== railMod.id) clearRail();
       root.classList.toggle('is-home', key === 'home');
       try { paint(); shownKey = key; } catch (e) { if (onError) onError(); else throw e; }
       // the outgoing picture stays where it was on screen even though the page has scrolled
@@ -272,7 +274,7 @@
       if (h1) h1.style.viewTransitionName = '';
     });
   }
-  // For views that need data: "Loading" appears only if the fetch is actually slow.
+  // For views that need data: "Loading" appears only if the fetch is actually slow. The key may depend on the data.
   function swapWhenLoaded(seq, key, path, loading, failed, paint) {
     var slow = setTimeout(function () {
       if (seq !== navSeq) return;
@@ -291,7 +293,7 @@
     }
     load(path).then(function (data) {
       clearTimeout(slow);
-      if (seq === navSeq) swapView(seq, key, function () { paint(data); }, fail);
+      if (seq === navSeq) swapView(seq, typeof key === 'function' ? key(data) : key, function () { paint(data); }, fail);
     }).catch(fail);
   }
   // ====================== end of motion helpers ==========================
@@ -407,6 +409,10 @@
     paintSidebar();
     paintTopbar();
   }
+  // A section title; the dot of a hot one stays on the line of the last word.
+  function hotTitle(s) {
+    return s.hot ? esc(s.title).replace(/\S+$/, '<span class="nowrap">$&<span class="hot-dot" title="Interview hot"></span></span>') : esc(s.title);
+  }
   function paintSidebar() {
     var mods = trackMods(activeTrack), cardsTotal = 0, tablesTotal = 0;
     mods.filter(isReady).forEach(function (m) { cardsTotal += m.counts.cards; tablesTotal += m.counts.tables; });
@@ -434,8 +440,7 @@
       if (isCur) {
         h += '<ul class="sec-list">';
         m.sections.forEach(function (s) {
-          h += '<li><a class="sec-link' + (progress[s.id] ? ' is-done' : '') + '" href="#' + s.id + '" data-sec="' + s.id + '"><span class="tick" aria-hidden="true"></span><span>' + esc(s.title) +
-            (s.hot ? '<span class="hot-dot" title="Interview hot"></span>' : '') + '</span></a></li>';
+          h += '<li><a class="sec-link' + (progress[s.id] ? ' is-done' : '') + '" href="#' + s.id + '" data-sec="' + s.id + '"><span class="tick" aria-hidden="true"></span><span>' + hotTitle(s) + '</span></a></li>';
         });
         h += '<li class="sec-ink" role="presentation" aria-hidden="true" hidden></li></ul>';
       }
@@ -448,6 +453,7 @@
       var again = sidebar.querySelector('a.' + held.classList[0] + '[href="' + held.getAttribute('href') + '"]');
       if (again) again.focus({ preventScroll: true });
     }
+    paintSubs();
     var ink = sidebar.querySelector('.sec-ink');
     if (ink && inkAt && inkAt.mod === current.mod) {   // rebuilt list: put the bar back before it moves
       placeInk(ink, inkAt);
@@ -455,6 +461,37 @@
       void ink.offsetHeight;
     }
     applyActive(false);
+  }
+  // The sub-headings of the open section, listed under it. They are read from the lesson, so they are known once it has loaded.
+  var subs = {}, activeSub = null;   // subs: { sectionId: [{ id, title }] }
+  function learnSubs(s) {
+    if (subs[s.id]) return;
+    var t = document.createElement('template');
+    t.innerHTML = s.html;
+    subs[s.id] = Array.prototype.map.call(t.content.querySelectorAll('h3'), function (h) {
+      var at = h.closest('[id]');   // tables and practice tasks carry the id on their box
+      return at && { id: at.id, title: headingText(h) };
+    }).filter(function (x, i, all) { return x && !(i && all[i - 1] && all[i - 1].title === x.title); });   // a table often repeats the heading above it
+  }
+  function headingText(h) {
+    var copy = h.cloneNode(true);
+    copy.querySelectorAll('.badge').forEach(function (b) { b.remove(); });
+    return copy.textContent.trim();
+  }
+  function subList(id) {
+    var list = subs[id] || [];
+    return list.length ? '<ul class="sub-list">' + list.map(function (x) {
+      return '<li><a class="sub-link" href="#' + x.id + '" data-sub="' + x.id + '">' + esc(x.title) + '</a></li>';
+    }).join('') + '</ul>' : '';
+  }
+  function paintSubs() {
+    var old = sidebar.querySelector('.sub-list'), link = sidebar.querySelector('.sec-link[data-sec="' + activeSec + '"]');
+    if (old) old.remove();
+    if (link) link.insertAdjacentHTML('afterend', subList(activeSec));
+    markSub();
+  }
+  function markSub() {
+    document.querySelectorAll('.sub-link').forEach(function (a) { a.classList.toggle('is-active', a.dataset.sub === activeSub); });
   }
   // The section being read: bold link plus one bar that glides along the edge of the list.
   var activeSec = null, inkAt = null;
@@ -476,9 +513,9 @@
     ink.hidden = false;
     if (!reveal) return;
     // scroll only the sidebar, never the page
-    var box = sidebar.getBoundingClientRect(), r = link.getBoundingClientRect();
+    var box = sidebar.getBoundingClientRect(), r = link.parentNode.getBoundingClientRect();
     if (r.top < box.top) sidebar.scrollTop -= box.top - r.top + 8;
-    else if (r.bottom > box.bottom) sidebar.scrollTop += r.bottom - box.bottom + 8;
+    else if (r.bottom > box.bottom) sidebar.scrollTop += Math.min(r.bottom - box.bottom, r.top - box.top) + 8;
   }
   // One button, two jobs: on small screens it opens the drawer, on wide ones it hides the list for good.
   var K_NAV = 'jch.nav.v1', WIDE = window.matchMedia('(min-width: 981px)');
@@ -527,7 +564,18 @@
     else setMenu(!sidebar.classList.contains('is-open'));
   });
   scrim.addEventListener('click', function () { setMenu(false); });
-  sidebar.addEventListener('click', function (e) { if (e.target.closest('a')) setMenu(false); });
+  sidebar.addEventListener('click', function (e) {
+    var a = e.target.closest('a');
+    if (!a) return;
+    setMenu(false);
+    againHere(a, e);
+  });
+  // A link to the address already shown changes nothing, so no hashchange fires: scroll there again.
+  function againHere(a, e) {
+    if (a.getAttribute('href') !== location.hash || current.view !== 'module') return;
+    e.preventDefault();
+    goTo(location.hash.slice(1));
+  }
 
   // ---------- hub and track pages ----------
   var homeSeen = false;
@@ -789,7 +837,7 @@
 
   // ---------- section marks at the right edge, with a panel of titles and progress (module pages) ----------
   var layout = document.getElementById('layout'), rail = document.getElementById('rail');
-  var railSec = null, railHeads = [], railMod = null;
+  var railMod = null;
   function openRail(open) {
     rail.classList.toggle('is-open', open);
     var b = rail.querySelector('.rail-ticks');
@@ -798,8 +846,9 @@
     var on = rail.querySelector('.rail-sec.is-active'), panel = rail.querySelector('.rail-panel');
     if (on) panel.scrollTop = on.offsetTop - panel.clientHeight / 3;
   }
-  function clearRail() { document.documentElement.classList.remove('is-reading'); layout.classList.remove('has-rail'); rail.classList.remove('is-open'); rail.innerHTML = ''; railSec = null; railHeads = []; railMod = null; }
+  function clearRail() { document.documentElement.classList.remove('is-reading'); layout.classList.remove('has-rail'); rail.classList.remove('is-open'); rail.innerHTML = ''; railMod = null; }
   function paintRail(mod) {
+    if (railMod === mod) { paintRailProgress(); return; }
     railMod = mod;
     rail.innerHTML = '<button type="button" class="rail-ticks" aria-label="Sections and progress" aria-expanded="false" aria-controls="rail-panel">' +
       mod.sections.map(function (s) { return '<span class="rail-tick" data-sec="' + s.id + '"></span>'; }).join('') + '</button>' +
@@ -809,7 +858,6 @@
       }).join('') + '</ul>' +
       (mod.counts.cards ? '<ul class="rail-links"><li><a href="#flashcards" data-fc-mod="' + mod.id + '">Flashcards (' + mod.counts.cards + ')</a></li></ul>' : '') + '</div>';
     layout.classList.add('has-rail');
-    document.documentElement.classList.add('is-reading');
     paintRailProgress();
     animate(rail.firstElementChild, [{ opacity: 0 }, { opacity: 1 }], { delay: ms('--t-page'), fill: 'backwards' });   // after the page it belongs to
   }
@@ -826,101 +874,131 @@
   rail.addEventListener('focusout', function (e) { if (e.relatedTarget && !rail.contains(e.relatedTarget)) openRail(false); });
   document.addEventListener('pointerdown', function (e) { if (!rail.contains(e.target)) openRail(false); });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && rail.classList.contains('is-open')) openRail(false); });
-  function headingText(h) {
-    var copy = h.cloneNode(true);
-    copy.querySelectorAll('.badge').forEach(function (b) { b.remove(); });
-    return copy.textContent.trim();
-  }
-  // The section being read: its dash, its row, and its H3s listed under the row.
+  // The open section: its dash, its row, and its sub-headings listed under the row. The cover has none.
   function paintRailList(id) {
-    var sec = document.getElementById(id);
-    if (!sec || !railMod || id === railSec) return;
-    railSec = id;
-    railHeads = Array.prototype.slice.call(sec.querySelectorAll('.prose h3'));
-    var old = rail.querySelector('.rail-list'), held = old && old.contains(document.activeElement);
+    var old = rail.querySelector('.sub-list'), row = null;
     if (old) old.remove();
-    var row = null;
     rail.querySelectorAll('[data-sec]').forEach(function (e) {
       var on = e.dataset.sec === id;
       e.classList.toggle('is-active', on);
       if (on && e.classList.contains('rail-sec')) row = e;
     });
-    if (row && railHeads.length) {
-      row.insertAdjacentHTML('afterend', '<ul class="rail-list">' + railHeads.map(function (h, i) {
-        return '<li><button type="button" class="rail-item" data-head="' + i + '">' + esc(headingText(h)) + '</button></li>';
-      }).join('') + '</ul>');
-    }
-    if (held) row.focus({ preventScroll: true });
+    if (row) row.insertAdjacentHTML('afterend', subList(id));
+    if (!id) document.documentElement.classList.remove('is-reading');
+    markSub();
   }
   rail.addEventListener('click', function (e) {
     if (e.target.closest('.rail-ticks')) {   // a tap has no hover: it opens and closes the panel
       if (e.pointerType === 'touch' || !rail.classList.contains('is-open')) openRail(!rail.classList.contains('is-open'));
       return;
     }
-    var item = e.target.closest('[data-head]');
-    if (item) {   // scroll only: heading ids are not routes, so the hash stays as it is
-      var target = railHeads[item.dataset.head], d = target.closest('details');
-      if (d) setOpenNow([d], true);
-      target.scrollIntoView();
-      playVisibleFigures();
-      return;
-    }
     var a = e.target.closest('a');
     if (!a) return;
     if (a.dataset.fcMod) pickCards(a.dataset.fcMod);
-    else if (a.getAttribute('href') === location.hash) { e.preventDefault(); goTo(location.hash.slice(1)); }   // no hashchange would fire
+    else againHere(a, e);
   });
 
-  // ---------- module ----------
+  // ---------- module: a cover page with its contents, then one page per section ----------
   var spy = null;
   function leaveModule() {
     if (spy) { spy.disconnect(); spy = null; }
     dropFigures();
-    activeSec = null;
+    activeSec = activeSub = null;
+  }
+  // The section an address belongs to: its own id, or anything inside it (a sub-heading, a table, a question).
+  function sectionOf(sections, anchor) {
+    return sections.filter(function (s) { return s.id === anchor; })[0] ||
+      sections.filter(function (s) { return s.html.indexOf('id="' + anchor + '"') >= 0; })[0] || null;
+  }
+  // Practice tasks come without ids: number them, so the menus can link to them.
+  function nameTasks(sections) {
+    sections.forEach(function (s) {
+      var n = 0;
+      s.html = s.html.replace(/<h3 class="practice-title"/g, function (tag) { return '<h3 id="' + s.id + '-task-' + (++n) + '"' + tag.slice(3); });
+    });
   }
   function renderModule(seq, mod, anchor) {
-    var sameModule = current.view === 'module' && current.mod === mod.id && view.querySelector('.module[data-mod="' + mod.id + '"]');
-    if (sameModule) { enter('module', mod.id, mod.track); goTo(anchor); playVisibleFigures(); return; }
-    leaveModule();
-    enter('module', mod.id, mod.track);
-    swapWhenLoaded(seq, mod.id, 'modules/' + mod.id + '.json', 'Loading ' + esc(mod.title) + '…',
-      'This module could not be loaded. Check your connection and reload the page.', function (sections) {
-      var c = mod.counts, p = modProgress(mod);
-      var h = '<article class="module" data-mod="' + mod.id + '"><header class="mod-head"><p class="eyebrow">' + esc(modName(mod)) + '</p><h1>' + esc(mod.title) + '</h1><p class="lede">' + esc(mod.summary) + '</p>' +
-        '<div class="mod-meta"><span>' + c.sections + ' sections</span><span>about ' + Math.round(c.minutes / 60 * 10) / 10 + ' hours</span><span>' + c.diagrams + ' diagrams</span><span>' + c.tables + ' comparison tables</span><span>' + c.cards + ' interview Q&amp;As</span></div>' +
-        '<div class="mod-progress"><div class="bar"><span id="mod-bar" style="width:' + pct(p.done, p.total) + '%"></span></div><span id="mod-bar-text">' + countHtml(p.done, p.total) + '</span></div></header>';
-      sections.forEach(function (s, i) {
-        var next = sections[i + 1];
-        var tools = s.kind === 'interview'
-          ? '<div class="qa-tools" data-qa-tools><button type="button" class="chip" data-lvl="all" aria-pressed="true">All levels</button><button type="button" class="chip" data-lvl="fresher" aria-pressed="false">Fresher</button><button type="button" class="chip" data-lvl="junior" aria-pressed="false">Junior</button><button type="button" class="chip" data-lvl="mid" aria-pressed="false">Mid</button>' +
-            '<button type="button" class="chip" data-flag="hot" aria-pressed="false">Hot only</button><button type="button" class="chip" data-flag="trap" aria-pressed="false">Traps only</button><span class="qa-count" data-qa-count></span><span class="spacer"></span>' +
-            '<button type="button" class="btn" data-qa-toggle>Open all answers</button><a class="btn" href="#flashcards" data-fc-mod="' + mod.id + '">Practise as flashcards</a></div>'
-          : '';
-        h += '<section class="sec" id="' + s.id + '" data-kind="' + s.kind + '"><div class="sec-head"><h2>' + esc(s.title) +
-          (s.hot ? '<span class="badge badge-hot" title="Asked very often in interviews">Interview hot</span>' : '') + '</h2><span class="sec-min">about ' + s.minutes + ' min</span></div>' +
-          '<div class="prose">' + tools + s.html + '</div><div class="sec-foot">' +
-          (s.kind !== 'refs' ? '<button type="button" class="done-btn" data-done="' + s.id + '" aria-pressed="' + (progress[s.id] ? 'true' : 'false') + '">' +
-            '<svg class="done-mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path pathLength="1" d="M4.6 8.3l2.3 2.3 4.5-4.8"/></svg>' +
-            '<span>' + (progress[s.id] ? 'Studied' : 'Mark as studied') + '</span></button>' : '<span></span>') +
-          (next ? '<a class="next-link" href="#' + next.id + '">Next: ' + esc(next.title) + ' <span class="arrow">&rarr;</span></a>' : '<a class="next-link" href="#' + mod.track + '">Back to overview</a>') +
-          '</div></section>';
-      });
-      view.innerHTML = h + '</article>';
-      document.title = mod.title + ' · Java Hub';
-      view.querySelectorAll('[data-qa-tools]').forEach(applyQaFilter);
-      var at = anchor && document.getElementById(anchor), inSec = at && at.closest('.sec');
-      paintRail(mod);
-      paintRailList(inSec ? inSec.id : sections[0].id);
-      startSpy(mod);
+    var page = current.view === 'module' && view.querySelector('.module[data-mod="' + mod.id + '"]'), here = page && document.getElementById(anchor);
+    if (here && page.contains(here)) {   // already on this page: only scroll
+      activeSec = here.closest('.sec').id;
+      enter('module', mod.id, mod.track);
       goTo(anchor);
-      view.querySelectorAll('figure.diagram').forEach(function (f) {
-        var canvas = f.querySelector('.diagram-canvas');
-        if (!canvas || !canvas.querySelector('svg')) return;
-        canvas.classList.add('can-zoom');
-        f.appendChild(el('<button type="button" class="zoom-btn" data-zoom>Enlarge</button>'));
+      playVisibleFigures();
+      return;
+    }
+    leaveModule();
+    var known = mod.sections.filter(function (s) { return s.id === anchor; })[0];
+    if (known) activeSec = known.id;
+    enter('module', mod.id, mod.track);
+    var path = 'modules/' + mod.id + '.json';
+    if (anchor === mod.id) {
+      load(path).catch(function () { /* only a head start: the lesson itself reports a failure */ });
+      swapView(seq, mod.id, function () { paintCover(mod); });
+      return;
+    }
+    swapWhenLoaded(seq, function (sections) { nameTasks(sections); return (sectionOf(sections, anchor) || mod).id; }, path, 'Loading ' + esc(mod.title) + '…',
+      'This module could not be loaded. Check your connection and reload the page.', function (sections) {
+        var s = sectionOf(sections, anchor);
+        if (s) paintLesson(mod, sections, s, anchor); else paintCover(mod);
       });
-      watchFigures();
+  }
+  function paintCover(mod) {
+    var c = mod.counts, p = modProgress(mod), last = lastIn(mod.track), secs = mod.sections;
+    var from = secs.filter(function (s) { return last && s.id === last.id; })[0], first = secs[0];
+    view.innerHTML = '<article class="module" data-mod="' + mod.id + '"><header class="mod-head"><p class="eyebrow">' + esc(modName(mod)) + '</p><h1>' + esc(mod.title) + '</h1><p class="lede">' + esc(mod.summary) + '</p>' +
+      '<div class="mod-meta"><span>' + c.sections + ' sections</span><span>about ' + Math.round(c.minutes / 60 * 10) / 10 + ' hours</span><span>' + c.diagrams + ' diagrams</span><span>' + c.tables + ' comparison tables</span><span>' + c.cards + ' interview Q&amp;As</span></div>' +
+      '<div class="mod-progress"><a class="btn btn-primary" href="#' + (from || first).id + '">' + (from ? 'Continue: ' + esc(from.title) : 'Start: ' + esc(first.title)) + '</a>' +
+      '<div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div><span>' + countHtml(p.done, p.total) + '</span></div></header>' +
+      '<ol class="toc">' + secs.map(function (s, i) {
+        return '<li><a class="toc-link' + (progress[s.id] ? ' is-done' : '') + '" href="#' + s.id + '"><span class="toc-n">' + (i + 1) + '</span><span>' + hotTitle(s) + '</span><span class="sec-min">' + s.minutes + ' min</span>' +
+          (s.kind === 'refs' ? '<span></span>' : '<span class="tick" role="img" aria-label="' + (progress[s.id] ? 'Studied' : 'Not studied') + '"></span>') + '</a></li>';
+      }).join('') + '</ol></article>';
+    document.title = mod.title + ' · Java Hub';
+    paintRail(mod);
+    paintRailList(null);
+    window.scrollTo(0, 0);
+  }
+  function paintLesson(mod, sections, s, anchor) {
+    var i = sections.indexOf(s), prev = sections[i - 1] || mod, next = sections[i + 1], mods = trackMods(mod.track), after = mods[mods.indexOf(mod) + 1];
+    var to = next ? { id: next.id, label: 'Next: ' + next.title }
+      : after && after.ready ? { id: after.id, label: 'Next module: ' + after.title } : { id: mod.track, label: 'Back to overview' };
+    var tools = s.kind === 'interview'
+      ? '<div class="qa-tools" data-qa-tools><button type="button" class="chip" data-lvl="all" aria-pressed="true">All levels</button><button type="button" class="chip" data-lvl="fresher" aria-pressed="false">Fresher</button><button type="button" class="chip" data-lvl="junior" aria-pressed="false">Junior</button><button type="button" class="chip" data-lvl="mid" aria-pressed="false">Mid</button>' +
+        '<button type="button" class="chip" data-flag="hot" aria-pressed="false">Hot only</button><button type="button" class="chip" data-flag="trap" aria-pressed="false">Traps only</button><span class="qa-count" data-qa-count></span><span class="spacer"></span>' +
+        '<button type="button" class="btn" data-qa-toggle>Open all answers</button><a class="btn" href="#flashcards" data-fc-mod="' + mod.id + '">Practise as flashcards</a></div>'
+      : '';
+    var arrow = function (d) { return '<span class="arrow" aria-hidden="true">&' + d + 'arr;</span>'; };
+    view.innerHTML = '<article class="module" data-mod="' + mod.id + '"><nav class="pager" aria-label="Previous and next section">' +
+      '<a class="btn" href="#' + prev.id + '" title="' + esc(prev.title) + '">' + arrow('l') + ' Previous</a><span>' + (i + 1) + ' of ' + sections.length + '</span>' +
+      '<a class="btn" href="#' + to.id + '" title="' + esc(to.label.replace(/^Next: /, '')) + '">Next ' + arrow('r') + '</a></nav>' +
+      '<section class="sec" id="' + s.id + '" data-kind="' + s.kind + '"><p class="eyebrow"><a href="#' + mod.id + '">' + esc(modName(mod)) + ': ' + esc(mod.title) + '</a></p>' +
+      '<div class="sec-head"><h1>' + esc(s.title) + (s.hot ? '<span class="badge badge-hot" title="Asked very often in interviews">Interview hot</span>' : '') + '</h1><span class="sec-min">about ' + s.minutes + ' min</span></div>' +
+      '<div class="prose">' + tools + s.html + '</div><div class="sec-foot"><a class="prev-link" href="#' + prev.id + '">' + arrow('l') + ' ' + esc(prev.title) + '</a>' +
+      (s.kind !== 'refs' ? '<button type="button" class="done-btn" data-done="' + s.id + '" aria-pressed="' + (progress[s.id] ? 'true' : 'false') + '">' +
+        '<svg class="done-mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path pathLength="1" d="M4.6 8.3l2.3 2.3 4.5-4.8"/></svg>' +
+        '<span>' + (progress[s.id] ? 'Studied' : 'Mark as studied') + '</span></button>' : '<span></span>') +
+      '<a class="next-link" href="#' + to.id + '">' + esc(to.label) + ' ' + arrow('r') + '</a></div></section></article>';
+    document.title = s.title + ' · ' + mod.title + ' · Java Hub';
+    view.querySelectorAll('[data-qa-tools]').forEach(applyQaFilter);
+    learnSubs(s);
+    activeSec = s.id;
+    paintSubs();
+    applyActive(true);
+    paintRail(mod);
+    paintRailList(s.id);
+    document.documentElement.classList.add('is-reading');
+    lastSeen = lastByTrack[mod.track] = { id: s.id, title: s.title, mod: mod.id };
+    store.set(K_LAST, lastSeen);
+    store.set(K_LAST_TRACKS, lastByTrack);
+    goTo(anchor);
+    startSpy(s);
+    view.querySelectorAll('figure.diagram').forEach(function (f) {
+      var canvas = f.querySelector('.diagram-canvas');
+      if (!canvas || !canvas.querySelector('svg')) return;
+      canvas.classList.add('can-zoom');
+      f.appendChild(el('<button type="button" class="zoom-btn" data-zoom>Enlarge</button>'));
     });
+    watchFigures();
   }
 
   // Opening by script must be instant, or the scroll target is measured mid-transition.
@@ -954,27 +1032,22 @@
 
   function goTo(anchor) {
     var target = anchor && document.getElementById(anchor);
-    if (!target || anchor === current.mod) { window.scrollTo(0, 0); return; }
+    if (!target || target.classList.contains('sec')) { window.scrollTo(0, 0); return; }
     var d = target.closest('details');   // the target itself when it is a <details>
     if (d) setOpenNow([d], true);
     target.scrollIntoView();
   }
 
-  function startSpy(mod) {
-    if (spy) spy.disconnect();
+  // Marks the sub-heading being read in both menus: the last one that has passed the upper third of the window.
+  function startSpy(s) {
     if (!('IntersectionObserver' in window)) return;
-    var inBand = {};
-    spy = new IntersectionObserver(function (entries) {
-      entries.forEach(function (en) { inBand[en.target.id] = en.isIntersecting; });
-      // the lowest section inside the reading band; when the band holds none, the last one stays
-      var s = mod.sections.filter(function (x) { return inBand[x.id]; }).pop();
-      if (!s) return;
-      if (s.id !== activeSec) { activeSec = s.id; applyActive(true); paintRailList(s.id); }
-      lastSeen = lastByTrack[mod.track] = { id: s.id, title: s.title, mod: mod.id };
-      store.set(K_LAST, lastSeen);
-      store.set(K_LAST_TRACKS, lastByTrack);
-    }, { rootMargin: '-15% 0px -70% 0px' });
-    view.querySelectorAll('.sec').forEach(function (s) { spy.observe(s); });
+    var heads = subs[s.id].map(function (x) { return document.getElementById(x.id); }).filter(Boolean);
+    spy = new IntersectionObserver(function () {
+      var on = heads.filter(function (h) { return h.getBoundingClientRect().top < window.innerHeight * .35; }).pop();
+      activeSub = on ? on.id : null;
+      markSub();
+    }, { rootMargin: '0px 0px -65% 0px' });
+    heads.forEach(function (h) { spy.observe(h); });
   }
 
   function applyQaFilter(tools) {
@@ -1001,8 +1074,6 @@
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     btn.querySelector('span').textContent = on ? 'Studied' : 'Mark as studied';
     var p = modProgress(mod), how = on ? 'roll' : 'quiet';
-    var bar = document.getElementById('mod-bar');
-    if (bar) { bar.style.width = pct(p.done, p.total) + '%'; setCount(document.getElementById('mod-bar-text'), p.done, p.total, how); }
     paintSidebar();
     paintTopbar(how);
     paintRailProgress();

@@ -130,30 +130,35 @@ a.mod-row:hover { background: var(--surface); color: var(--ink); }
 .sec-link:hover { background: var(--surface); color: var(--ink); }
 .sec-link.is-active { color: var(--accent-ink); font-weight: 600; }
 .tick { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid var(--line); display: inline-block; transform: translateY(1px); }
-.sec-link.is-done .tick, .rail-sec.is-done .tick { background: var(--good); border-color: var(--good); box-shadow: inset 0 0 0 2px var(--surface); }
+:is(.sec-link, .rail-sec, .toc-link).is-done .tick { background: var(--good); border-color: var(--good); box-shadow: inset 0 0 0 2px var(--surface); }
+.sub-list { list-style: none; margin: 1px 0 6px; padding: 0 0 0 26px; }
+.sub-link { display: block; padding: 3px 8px; border-radius: 6px; font-size: 13px; line-height: 1.4; color: var(--ink-2); text-decoration: none; overflow-wrap: anywhere; }
+.sub-link:hover { background: var(--surface); color: var(--ink); }
+.sub-link.is-active { color: var(--accent-ink); background: var(--accent-soft); }
+.nowrap { white-space: nowrap; }
 .hot-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--hot); margin-left: 6px; transform: translateY(-2px); }
 
-/* ---------- section marks: one dash per section, the panel with titles and progress opens over them ---------- */
-.rail { --free: calc((100vw - 16px - var(--nav, var(--sidebar-w)) - var(--sheet)) / 2);
-  display: none; position: fixed; right: max(6px, calc(var(--free) - 52px)); top: calc(var(--topbar-h) + 12px); bottom: 12px; z-index: 15; align-items: center; pointer-events: none; }
+/* ---------- section marks: one dash per section at the window's edge. The panel with titles and progress
+   opens in the space beside the lesson, never over it. ---------- */
+.layout { --free: calc((100vw - 16px - var(--nav, var(--sidebar-w)) - var(--sheet)) / 2); }   /* beside a centred lesson */
+.rail { display: none; position: fixed; right: 8px; top: calc(var(--topbar-h) + 12px); bottom: 12px; z-index: 15; align-items: center; pointer-events: none; }
 .rail-ticks { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; max-height: 100%; padding: 8px 4px; border: 0; background: none; pointer-events: auto; }
 .rail-tick { flex: 0 1 12px; min-height: 5px; display: flex; align-items: center; }
 .rail-tick::before { content: ""; width: 14px; height: 2px; border-radius: 1px; background: #b3bccb; transition: width var(--t-fast), background-color var(--t-fast); }
 .rail-tick.is-done::before { background: var(--good); }
 .rail-tick.is-active::before { width: 22px; background: var(--ink); }
-.rail-panel { position: absolute; right: 0; top: 50%; translate: 0 -50%; transform: translateX(8px) scale(.98); transform-origin: 100% 50%; width: 300px; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; padding: 14px 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 32px rgb(10 20 40 / .16); font-size: 13.5px; line-height: 1.4; pointer-events: auto; visibility: hidden; opacity: 0; transition: opacity var(--t-fast), visibility var(--t-fast), transform var(--t-base) var(--ease-out); }
+.rail-panel { position: absolute; right: 0; top: 50%; translate: 0 -50%; transform: translateX(8px) scale(.98); transform-origin: 100% 50%; width: clamp(224px, var(--free) - 20px, 300px); max-height: 100%; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #c9d1de transparent; overscroll-behavior: contain; padding: 14px 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 32px rgb(10 20 40 / .16); font-size: 13.5px; line-height: 1.4; pointer-events: auto; visibility: hidden; opacity: 0; transition: opacity var(--t-fast), visibility var(--t-fast), transform var(--t-base) var(--ease-out); }
 .rail.is-open .rail-panel { visibility: visible; opacity: 1; transform: none; }
 .rail-head { padding: 0 8px 12px; }
 .rail-head .bar { margin-top: 8px; }
 .rail-count { font-weight: 600; font-variant-numeric: tabular-nums; }
 .rail ul { list-style: none; margin: 0; padding: 0; }
+.rail .sub-list { padding: 0 0 6px 22px; }
 .rail-sec { display: grid; grid-template-columns: 16px 1fr; gap: 6px; align-items: baseline; padding: 5px 8px; border-radius: 6px; color: var(--ink-2); text-decoration: none; }
 .rail-sec.is-active { color: var(--accent-ink); font-weight: 600; }
-.rail-item { display: block; width: 100%; text-align: left; border: 0; background: none; border-radius: 6px; padding: 4px 8px 4px 30px; color: var(--ink-2); overflow-wrap: anywhere; }
-.rail-sec:hover, .rail-item:hover, .rail-links a:hover { background: var(--surface-2); color: var(--accent-ink); }
+.rail-sec:hover, .rail .sub-link:hover, .rail-links a:hover { background: var(--surface-2); color: var(--accent-ink); }
 .rail-links { margin-top: 8px !important; padding-top: 8px !important; border-top: 1px solid var(--line); }
 .rail-links a { display: block; padding: 5px 8px; border-radius: 6px; font-weight: 500; text-decoration: none; }
-@media (min-width: 981px) { .layout.has-rail .rail { display: flex; } }
 
 /* ---------- module list hidden (wide screens; small ones use the drawer) ---------- */
 @media (min-width: 981px) {
@@ -161,8 +166,18 @@ a.mod-row:hover { background: var(--surface); color: var(--ink); }
   .layout.nav-hidden .sidebar { display: none; }
   .layout.nav-hidden { --nav: 0px; }
 }
-/* the shell stops growing here, so the marks measure from its edge */
-@media (min-width: 1376px) { .rail { --free: calc((100vw - 16px - var(--shell)) / 2 + (var(--shell) - var(--nav, var(--sidebar-w)) - var(--sheet)) / 2); } }
+/* the shell stops growing here, so the space is measured from its edge */
+@media (min-width: 1376px) { .layout { --free: calc((100vw - 16px - var(--shell)) / 2 + (var(--shell) - var(--nav, var(--sidebar-w)) - var(--sheet)) / 2); } }
+/* The marks show only where their panel fits. When the module list is open on a narrower window it already lists the sections.
+   Where centring leaves the panel too little room, the lesson moves a little to the left. */
+@media (min-width: 1128px) {
+  .layout.has-rail.nav-hidden .rail { display: flex; }
+  .layout.nav-hidden .view > .module { position: relative; right: max(0px, 240px - var(--free)); }
+}
+@media (min-width: 1440px) {
+  .layout.has-rail .rail { display: flex; }
+  .view > .module { position: relative; right: max(0px, 240px - var(--free)); }
+}
 /* ---------- shared bits ---------- */
 .eyebrow { font: 600 12px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent-ink); margin: 0 0 8px; }
 .lede { font-size: 18px; color: var(--ink-2); margin: 10px 0 0; max-width: 62ch; text-wrap: pretty; }
@@ -181,6 +196,7 @@ a.mod-row:hover { background: var(--surface); color: var(--ink); }
 .btn-primary:hover { color: var(--surface); background: var(--accent-ink); }
 .arrow { display: inline-block; transition: transform var(--t-base) var(--ease-out); }
 a:hover .arrow, a:focus-visible .arrow { transform: translateX(4px); }
+a:hover .arrow:first-child, a:focus-visible .arrow:first-child { transform: translateX(-4px); }
 .chip { padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-size: 13px; font-weight: 500; color: var(--ink-2); }
 .chip[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--bg); }
 .bar { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
@@ -344,13 +360,23 @@ a.station-link:hover h4 { color: var(--accent-ink); }
 .mod-meta span { white-space: nowrap; }
 .mod-progress { display: flex; align-items: center; gap: 12px; margin-top: 14px; font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .mod-progress .bar { flex: 1; max-width: 320px; }
-.sec:last-child { border-bottom: 0; }
-.sec { padding: 40px 0 28px; border-bottom: 1px solid var(--line); scroll-margin-top: calc(var(--topbar-h) + 8px); }
-.sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
-.sec-head h2 { font-size: clamp(22px, 3vw, 28px); letter-spacing: -.01em; }
-.sec-head h2 .badge { margin-left: 8px; transform: translateY(-3px); }
+.mod-progress .btn { margin-right: 6px; }
+/* the contents of a module, on its cover */
+.toc { list-style: none; margin: 0 -12px; padding: 8px 0 24px; }
+.toc-link { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto 14px; gap: 12px; align-items: center; padding: 10px 12px; border-radius: 9px; color: var(--ink); font-weight: 500; text-decoration: none; }
+.toc-link:hover { background: var(--surface-2); color: var(--accent-ink); }
+.toc-n { font: 500 12.5px var(--font-mono); color: var(--ink-2); }
+/* one page per section: previous and next above and below the lesson */
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 30px; font: 500 12.5px var(--font-mono); color: var(--ink-2); }
+.pager .btn { font-family: var(--font-body); }
+.sec { padding: 0 0 28px; }
+.sec .eyebrow a { color: inherit; text-decoration: none; }
+.sec .eyebrow a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.sec-head h1 { font-size: clamp(28px, 4vw, 38px); letter-spacing: -.02em; }
+.sec-head h1 .badge { margin-left: 8px; transform: translateY(-3px); }
 .sec-min { font: 500 12px var(--font-mono); color: var(--ink-2); white-space: nowrap; }
-.sec-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 26px; }
+.sec-foot { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; margin-top: 36px; padding-top: 24px; border-top: 1px solid var(--line); }
 .done-btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); font-weight: 500; font-size: 14px; }
 .done-mark { width: 16px; height: 16px; flex: none; fill: none; }
 .done-mark circle { stroke: var(--ink-2); stroke-width: 1.5; transition: fill var(--t-fast), stroke var(--t-fast); }
@@ -359,7 +385,9 @@ a.station-link:hover h4 { color: var(--accent-ink); }
 .done-btn[aria-pressed="true"] { background: var(--good-soft); border-color: var(--good); color: var(--good); }
 .done-btn[aria-pressed="true"] circle { fill: var(--good); stroke: var(--good); }
 .done-btn[aria-pressed="true"] path { opacity: 1; transition: none; }
-.next-link { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; margin-right: -14px; border-radius: 9px; font-size: 14px; font-weight: 500; text-decoration: none; }
+.prev-link, .next-link { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 9px; font-size: 14px; font-weight: 500; text-decoration: none; }
+.next-link { justify-self: end; margin-right: -14px; text-align: right; }
+.prev-link { justify-self: start; margin-left: -14px; }
 /* once a section is studied, going on is the obvious next step */
 .sec-foot:has(.done-btn[aria-pressed="true"]) .next-link { margin-right: 0; background: var(--accent); color: var(--surface); }
 .sec-foot:has(.done-btn[aria-pressed="true"]) .next-link:hover { background: var(--accent-ink); }
@@ -512,7 +540,7 @@ details.qa.is-hidden { display: none; }
 .tv-open { font-size: 13.5px; font-weight: 500; }
 
 /* ---------- motion ---------- */
-.btn, .chip, .done-btn, .copy-btn, .icon-btn, .side-link, .mod-row, .sec-link, .tool-link, .fc-card, .rail-sec, .rail-item, .rail-links a, .text-btn, .station h4, .ring-track, .segmented > *, .next-link {
+.btn, .chip, .done-btn, .copy-btn, .icon-btn, .side-link, .mod-row, .sec-link, .tool-link, .fc-card, .rail-sec, .sub-link, .toc-link, .rail-links a, .text-btn, .station h4, .ring-track, .segmented > *, .next-link, .prev-link {
   transition: color var(--t-fast), background-color var(--t-fast), border-color var(--t-fast), fill var(--t-fast), stroke var(--t-fast), transform var(--t-fast); }
 .done-btn[aria-pressed="true"] { transition-duration: var(--t-base); }
 
@@ -576,7 +604,7 @@ details.qa.is-hidden { display: none; }
   .sidebar { position: fixed; left: 0; top: var(--topbar-h); bottom: 0; width: min(320px, 88vw); height: auto; z-index: 20; background: var(--surface); transform: translateX(-102%); transition: transform var(--t-base) var(--ease-out); }
   .sidebar.is-open { transform: none; box-shadow: 8px 0 30px rgb(8 12 20 / .2); }
   .overall-bar { width: 60px; }
-  .side-link:hover, a.mod-row:hover, .sec-link:hover { background: var(--surface-2); }
+  .side-link:hover, a.mod-row:hover, .sec-link:hover, .sub-link:hover { background: var(--surface-2); }
 }
 @media (max-width: 1100px) {
   .home-top, .home-grid { grid-template-columns: minmax(0, 1fr); }
@@ -603,6 +631,13 @@ details.qa.is-hidden { display: none; }
   .station-head { grid-template-columns: minmax(0, 1fr); }
   .station-meta { display: none; }
   .sec-head { flex-direction: column; gap: 4px; }
+  .pager { margin-bottom: 22px; }
+  .sec-foot { grid-template-columns: 1fr 1fr; }
+  .sec-foot .done-btn { grid-column: 1 / -1; grid-row: 1; justify-content: center; min-height: 44px; }
+  .sec-foot :is(.prev-link, .next-link) { margin-inline: 0; padding-inline: 0; }
+  .sec-foot:has(.done-btn[aria-pressed="true"]) .next-link { padding-inline: 14px; }
+  .mod-progress { flex-wrap: wrap; }
+  .mod-progress .btn { width: 100%; margin: 0 0 6px; justify-content: center; }
   .qa-a, .qa-src { padding-left: 16px; }
   details.qa > summary { flex-wrap: wrap; }
   .fc-card { padding: 18px; min-height: 240px; }
