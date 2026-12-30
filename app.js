@@ -1,11 +1,12 @@
-/* Java Core Handbook: routing, progress, search, flashcards. Plain script, no build step.
-   Data: the manifest is inlined in index.html; lessons load from modules/mNN.json on demand;
+/* Java Hub: two tracks (Java Core, Java Spring), routing, progress, search, flashcards. Plain script, no build step.
+   Data: the manifest is inlined in index.html; lessons load from modules/<id>.json on demand;
    data/search.json, data/cards.json and data/tables.json load the first time they are needed. */
 (function () {
   'use strict';
 
   var manifest = JSON.parse(document.getElementById('manifest').textContent);
   var MODS = manifest.modules;
+  var TRACKS = manifest.tracks;
   var view = document.getElementById('view');
   var sidebar = document.getElementById('sidebar');
   var scrim = document.getElementById('scrim');
@@ -20,6 +21,12 @@
   function el(html) { var t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstElementChild; }
   function modById(id) { for (var i = 0; i < MODS.length; i++) if (MODS[i].id === id) return MODS[i]; return null; }
   function pct(a, b) { return b ? Math.round((a / b) * 100) : 0; }
+  function trackById(id) { return TRACKS.filter(function (t) { return t.id === id; })[0] || null; }
+  function trackMods(id) { return MODS.filter(function (m) { return m.track === id; }); }
+  function isReady(m) { return m.ready; }
+  function shortName(track) { return track.title.replace(/^Java /, ''); }
+  // "Module 05" in Java Core, "Spring Module 01" elsewhere: the form the lessons use in pointers.
+  function modName(m) { return (m.track === 'core' ? '' : shortName(trackById(m.track)) + ' ') + 'Module ' + m.n; }
 
   // ======================================================================
   // MOTION HELPERS. Motion answers the learner. CSS transitions, element.animate and
@@ -202,6 +209,20 @@
   var cardMarks = store.get(K_CARDS, {});     // { cardId: 'known' | 'again' }
   var lastSeen = store.get(K_LAST, null);     // { id, title, mod }
 
+  // ---------- tracks: the active one, and where each was last read ----------
+  var K_TRACK = 'jch.track.v1', K_LAST_TRACKS = 'jch.last.tracks.v1';
+  var activeTrack = store.get(K_TRACK, 'core');
+  if (!trackById(activeTrack)) activeTrack = 'core';
+  var lastByTrack = store.get(K_LAST_TRACKS, {}) || {};          // { trackId: { id, title, mod } }
+  // the single key from before there were tracks is always the newest position, so it wins
+  if (lastSeen && modById(lastSeen.mod)) lastByTrack[modById(lastSeen.mod).track] = lastSeen;
+  function setTrack(id) { if (id !== activeTrack) { activeTrack = id; store.set(K_TRACK, id); } }
+  // The last read position of a track, if its module is still there to open.
+  function lastIn(trackId) {
+    var last = lastByTrack[trackId], m = last && modById(last.mod);
+    return m && m.ready && m.track === trackId ? last : null;
+  }
+
   // ---------- study activity (last 60 days, the viewer's local dates) ----------
   var K_ACT = 'jch.activity.v1', K_ACT_TODAY = 'jch.activity.today.v1';
   var activity = store.get(K_ACT, {}) || {};                     // { 'YYYY-MM-DD': n }
@@ -261,13 +282,20 @@
     secs.forEach(function (s) { if (progress[s.id]) done++; });
     return { done: done, total: secs.length };
   }
-  function overallProgress() {
+  // one track, or both together
+  function overallProgress(trackId) {
     var done = 0, total = 0;
-    MODS.forEach(function (m) { if (m.ready) { var p = modProgress(m); done += p.done; total += p.total; } });
+    (trackId ? trackMods(trackId) : MODS).filter(isReady).forEach(function (m) { var p = modProgress(m); done += p.done; total += p.total; });
     return { done: done, total: total };
   }
-  function paintOverall(how) {
-    var p = overallProgress();
+  // The top bar shows the active track; on the hub it has no tag and counts both.
+  var tagEl = document.querySelector('.brand-tag'), overallEl = document.getElementById('overall');
+  function paintTopbar(how) {
+    var track = current.view === 'home' ? null : trackById(activeTrack);
+    tagEl.hidden = !track;
+    tagEl.textContent = track ? track.tag : '';
+    overallEl.title = 'Sections studied in ' + (track ? track.title : 'both tracks');
+    var p = overallProgress(track && track.id);
     var fill = document.getElementById('overall-fill'), v = pct(p.done, p.total);
     if (v || fill.style.width) fill.style.width = v + '%';   // nothing to show: no transition from 0 to 0
     setCount(document.getElementById('overall-text'), p.done, p.total, how);
@@ -275,17 +303,30 @@
 
   // ---------- sidebar ----------
   var current = { view: 'home', mod: null };
+  // Every page change: what is shown, which track it belongs to, and the chrome around it.
+  function enter(name, mod, trackId) {
+    current = { view: name, mod: mod };
+    if (trackId) setTrack(trackId);
+    paintSidebar();
+    paintTopbar();
+  }
   function paintSidebar() {
-    var cardsTotal = 0, tablesTotal = 0;
-    MODS.forEach(function (m) { if (m.ready) { cardsTotal += m.counts.cards; tablesTotal += m.counts.tables; } });
-    var h = '<div class="side-links">' +
-      '<a class="side-link' + (current.view === 'home' ? ' is-current' : '') + '" href="#home">Overview</a>' +
-      '<a class="side-link' + (current.view === 'flashcards' ? ' is-current' : '') + '" href="#flashcards">Interview flashcards <span class="side-count">' + cardsTotal + '</span></a>' +
-      '<a class="side-link' + (current.view === 'tables' ? ' is-current' : '') + '" href="#tables">Comparison tables <span class="side-count">' + tablesTotal + '</span></a>' +
+    var mods = trackMods(activeTrack), cardsTotal = 0, tablesTotal = 0;
+    mods.filter(isReady).forEach(function (m) { cardsTotal += m.counts.cards; tablesTotal += m.counts.tables; });
+    var on = function (name) { return current.view === name ? ' is-current' : ''; };
+    var h = '<a class="side-link side-hub' + on('home') + '" href="#home">Java Hub</a>' +
+      '<div class="segmented track-switch" role="group" aria-label="Track">' + TRACKS.map(function (t) {
+        var cur = t.id === activeTrack ? ' aria-current="' + (current.view === 'track' ? 'page' : 'true') + '"' : '';
+        return '<a class="track-opt" href="#' + t.id + '"' + cur + '>' + esc(t.title) + '</a>';
+      }).join('') + '</div>' +
+      '<div class="side-links">' +
+      '<a class="side-link' + on('track') + '" href="#' + activeTrack + '">Overview</a>' +
+      '<a class="side-link' + on('flashcards') + '" href="#flashcards">Interview flashcards <span class="side-count">' + cardsTotal + '</span></a>' +
+      '<a class="side-link' + on('tables') + '" href="#tables">Comparison tables <span class="side-count">' + tablesTotal + '</span></a>' +
       '</div><div class="side-heading">Modules</div><ul class="mod-list">';
-    MODS.forEach(function (m) {
+    mods.forEach(function (m) {
       if (!m.ready) {
-        h += '<li><span class="mod-row is-soon"><span class="mod-num">' + m.n + '</span><span class="mod-title">' + esc(m.title) + '</span><span class="mod-state">not yet</span></span></li>';
+        h += '<li><span class="mod-row is-soon"><span class="mod-num">' + m.n + '</span><span class="mod-title">' + esc(m.title) + '</span><span class="mod-state">' + (m.planned ? 'soon' : 'not yet') + '</span></span></li>';
         return;
       }
       var p = modProgress(m), isCur = current.mod === m.id;
@@ -303,7 +344,13 @@
       }
       h += '</li>';
     });
+    // the rebuild drops keyboard focus: give it back to the same link, unless the drawer has closed
+    var held = sidebar.contains(document.activeElement) && document.activeElement.getAttribute('href') ? document.activeElement : null;
     sidebar.innerHTML = h + '</ul>';
+    if (held && (window.innerWidth > 980 || sidebar.classList.contains('is-open'))) {
+      var again = sidebar.querySelector('a.' + held.classList[0] + '[href="' + held.getAttribute('href') + '"]');
+      if (again) again.focus({ preventScroll: true });
+    }
     var ink = sidebar.querySelector('.sec-ink');
     if (ink && inkAt && inkAt.mod === current.mod) {   // rebuilt list: put the bar back before it moves
       placeInk(ink, inkAt);
@@ -345,13 +392,17 @@
   scrim.addEventListener('click', function () { setMenu(false); });
   sidebar.addEventListener('click', function (e) { if (e.target.closest('a')) setMenu(false); });
 
-  // ---------- home ----------
+  // ---------- hub and track pages ----------
   var homeSeen = false;
   function renderHome(seq) {
-    current = { view: 'home', mod: null };
     leaveModule();
-    paintSidebar();
-    swapView(seq, 'home', paintHome);
+    enter('home', null);
+    swapView(seq, 'home', paintHub);
+  }
+  function renderTrack(seq, id) {
+    leaveModule();
+    enter('track', null, id);
+    swapView(seq, id, function () { paintTrack(trackById(id)); });
   }
   // Count up, fill and light the days: first visit of a page load only, and only if there is progress.
   function introHome(done) {
@@ -377,15 +428,18 @@
       animate(d, [{ opacity: 0 }, { opacity: 1 }], { delay: i * 20, fill: 'backwards' });
     });
   }
-  // The learning path: a heading before the first module of each stage.
-  var STAGES = { m00: 'Platform', m01: 'Language basics', m04: 'Objects and design', m07: 'Errors and collections',
-    m09: 'Functional and concurrent code', m11: 'Libraries and databases' };
   function isComplete(m) { if (!m.ready) return false; var p = modProgress(m); return p.done === p.total; }
-  // Where to carry on: the module last read, unless it is finished.
-  function currentStation() {
+  // Where to carry on in a track: the module last read there, unless it is finished.
+  function currentStation(trackId) {
     var open = function (m) { return m.ready && !isComplete(m); };
-    var last = lastSeen && modById(lastSeen.mod);
-    return last && open(last) ? last : MODS.filter(open)[0] || null;
+    var last = lastIn(trackId), m = last && modById(last.mod);
+    return m && open(m) ? m : trackMods(trackId).filter(open)[0] || null;
+  }
+  // The primary action of a track: continue where it was left, else its first written module.
+  function carryOn(trackId) {
+    var last = lastIn(trackId), first = trackMods(trackId).filter(isReady)[0];
+    if (last) return { href: '#' + last.id, label: 'Continue: ' + last.title };
+    return first ? { href: '#' + first.id, label: 'Start with ' + first.title } : null;
   }
   function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
   // The number (or a check) inside a ring that shows the share of sections studied.
@@ -395,17 +449,22 @@
       (part ? '<circle class="ring-arc" cx="22" cy="22" r="20.5" pathLength="1" stroke-dasharray="' + part + ' 1" data-part="' + part + '" transform="rotate(-90 22 22)"/>' : '') +
       (complete ? '<path class="ring-check" d="M14.5 22.5l5 5 10-10.5"/></svg>' : '</svg><span class="station-n">' + m.n + '</span>') + '</span>';
   }
-  function pathHtml() {
+  // The learning path of one track: its stages, one station per module, planned ones not linked.
+  function pathHtml(track) {
+    var list = [], stageAt = {};
+    track.stages.forEach(function (st) {
+      st.modules.forEach(function (id, i) { list.push(modById(id)); if (!i) stageAt[id] = st.title; });
+    });
     // "Start" only makes sense at the head of the path with nothing studied yet
-    var cur = currentStation(), flag = !overallProgress().done && cur === MODS[0] ? 'Start here' : 'Continue here';
-    return MODS.map(function (m, i) {
+    var cur = currentStation(track.id), flag = !overallProgress(track.id).done && cur === list.filter(isReady)[0] ? 'Start here' : 'Continue here';
+    return list.map(function (m, i) {
       var p = m.ready ? modProgress(m) : { done: 0, total: 0 }, complete = isComplete(m), c = m.counts;
-      var cls = 'station' + (complete ? ' is-done' : '') + (m === cur ? ' is-current' : '') + (i && isComplete(MODS[i - 1]) ? ' from-done' : '');
+      var cls = 'station' + (complete ? ' is-done' : '') + (m === cur ? ' is-current' : '') + (m.planned ? ' is-planned' : '') + (i && isComplete(list[i - 1]) ? ' from-done' : '');
       var meta = m.ready ? [plural(c.sections, 'section'), 'about ' + Math.round(c.minutes / 60 * 10) / 10 + ' h', plural(c.diagrams, 'diagram'),
         plural(c.tables, 'table'), plural(c.cards, 'interview Q&amp;A')].map(function (t) { return '<span>' + t + '</span>'; }).join(' &middot; ') : '';
-      var count = !m.ready ? 'Not written yet' : complete ? '<span class="is-complete">Complete</span>' : p.done + ' / ' + p.total + ' studied';
+      var count = m.planned ? 'Coming soon' : !m.ready ? 'Not written yet' : complete ? '<span class="is-complete">Complete</span>' : p.done + ' / ' + p.total + ' studied';
       var tag = m.ready ? 'a' : 'div';
-      return '<li class="' + cls + '">' + (STAGES[m.id] ? '<h3 class="stage">' + STAGES[m.id] + '</h3>' : '') +
+      return '<li class="' + cls + '">' + (stageAt[m.id] ? '<h3 class="stage">' + esc(stageAt[m.id]) + '</h3>' : '') +
         '<' + tag + ' class="station-link"' + (m.ready ? ' href="#' + m.id + '"' : '') + '>' + ringHtml(m, p, complete) +
         '<div class="station-body"><div class="station-head"><div><h4>' + esc(m.title) + '</h4>' + (m === cur ? ' <span class="station-flag">' + flag + '</span>' : '') + '</div>' +
         '<span class="station-count">' + count + '</span></div><p class="station-sum">' + esc(m.summary) + '</p>' +
@@ -414,64 +473,97 @@
   }
 
   // One interview question per local day; "Another question" walks on from there until the day changes.
-  var qDay = null, qStep = 0;
+  // scope is a track id on a track page, and empty on the hub, where both tracks take part.
+  var qDay = null, qSteps = {};
   function gcd(a, b) { return b ? gcd(b, a % b) : a; }
-  function dailyQuestion() {
-    var list = manifest.daily || [], d = new Date();
+  function dailyQuestion(scope) {
+    var list = (manifest.daily || []).filter(function (q) { return !scope || q.track === scope; }), d = new Date();
     var day = Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5);
-    if (day !== qDay) { qDay = day; qStep = 0; }
+    if (day !== qDay) { qDay = day; qSteps = {}; }
     // the list is in module order: a stride that shares no factor with its length mixes the modules
     var stride = 53; while (list.length > 1 && gcd(stride, list.length) !== 1) stride++;
-    return list[((day + qStep) * stride) % list.length];
+    return list[((day + (qSteps[scope] || 0)) * stride) % list.length];
   }
-  function questionHtml(q) {
+  function questionHtml(q, scope) {
     var m = modById(q.m);
-    return '<span class="lvl lvl-' + q.level + '">' + q.level + '</span><p class="qotd-q">' + q.q + '</p><p class="qotd-mod">' + m.n + ' ' + esc(m.title) + '</p>';
+    return '<span class="lvl lvl-' + q.level + '">' + q.level + '</span><p class="qotd-q">' + q.q + '</p><p class="qotd-mod">' +
+      (scope ? '' : esc(trackById(q.track).title) + ' &middot; ') + m.n + ' ' + esc(m.title) + '</p>';
   }
-  function questionPanel() {
-    var q = dailyQuestion();
+  function questionPanel(scope) {
+    var q = dailyQuestion(scope);
     if (!q) return '';
-    return '<section class="tint qotd"><h2 class="home-label">Interview question of the day</h2><div class="qotd-body" aria-live="polite">' + questionHtml(q) + '</div>' +
+    return '<section class="tint qotd" data-scope="' + scope + '"><h2 class="home-label">Interview question of the day</h2><div class="qotd-body" aria-live="polite">' + questionHtml(q, scope) + '</div>' +
       '<div class="qotd-actions"><button type="button" class="btn" data-q-open="' + q.id + '">See the answer</button>' +
       '<button type="button" class="text-btn" data-q-next>Another question</button></div></section>';
   }
   function nextQuestion() {
-    dailyQuestion();   // resets the step first if midnight has passed
-    qStep++;
-    var q = dailyQuestion();
-    view.querySelector('.qotd-body').innerHTML = questionHtml(q);
+    var scope = view.querySelector('.qotd').dataset.scope;
+    dailyQuestion(scope);   // resets the steps first if midnight has passed
+    qSteps[scope] = (qSteps[scope] || 0) + 1;
+    var q = dailyQuestion(scope);
+    view.querySelector('.qotd-body').innerHTML = questionHtml(q, scope);
     view.querySelector('[data-q-open]').dataset.qOpen = q.id;
   }
-  var LEGEND = [['accent', 'Key idea', 'The mental model to keep for the section.'],
-    ['hot', 'Interviewers ask this', 'What is usually asked here and what a strong answer contains.'],
-    ['bad', 'Gotcha', 'Surprising behaviour and common wrong answers.'],
-    ['good', 'Spring connection', 'Where the concept shows up in Spring, JPA or Hibernate.'],
-    ['alt', 'Comparison', 'Side-by-side table with when to use each option.'],
-    ['alt', 'Java 21+', 'A badge with the release that introduced a feature.']];
+  var LEGEND_KEY = ['accent', 'Key idea', 'The mental model to keep for the section.'],
+    LEGEND_HOT = ['hot', 'Interviewers ask this', 'What is usually asked here and what a strong answer contains.'],
+    LEGEND_BAD = ['bad', 'Gotcha', 'Surprising behaviour and common wrong answers.'],
+    LEGEND_TABLE = ['alt', 'Comparison', 'Side-by-side table with when to use each option.'];
+  var LEGEND = {
+    core: [LEGEND_KEY, LEGEND_HOT, LEGEND_BAD, ['good', 'Spring connection', 'Where the concept shows up in Spring, JPA or Hibernate.'],
+      LEGEND_TABLE, ['alt', 'Java 21+', 'A badge with the release that introduced a feature.']],
+    spring: [LEGEND_KEY, LEGEND_HOT, LEGEND_BAD, ['accent', 'Java Core connection', 'The Java idea a Spring feature builds on: what is the same and what differs.'], LEGEND_TABLE]
+  };
 
-  function paintHome() {
-    var ready = MODS.filter(function (m) { return m.ready; });
-    var p = overallProgress(), cards = 0, tables = 0;
-    ready.forEach(function (m) { cards += m.counts.cards; tables += m.counts.tables; });
-    var cont = lastSeen && modById(lastSeen.mod) && modById(lastSeen.mod).ready
-      ? '<a class="btn btn-primary" href="#' + lastSeen.id + '">Continue: ' + esc(lastSeen.title) + '</a>'
-      : (ready.length ? '<a class="btn btn-primary" href="#' + ready[0].id + '">Start with ' + esc(ready[0].title) + '</a>' : '');
-    view.innerHTML = '<div class="home">' +
-      '<div class="home-top"><header class="home-head"><h1>Java Core Handbook</h1>' +
-      '<p class="lede">Every Java Core topic explained once, down to how it works inside, with comparison tables, draw.io diagrams and the interview questions that come with it.</p>' +
-      '<div class="status-actions">' + cont + '</div></header>' +
-      '<section class="tint home-status"><h2 class="home-label">Your progress</h2><div class="status-num"><span class="count">' + p.done + '</span><small>of ' + p.total + ' sections studied</small></div>' +
-      '<div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div>' + activityRow() + '</section></div>' +
-      '<div class="home-grid"><section class="path"><h2>Learning path</h2><ol class="stations">' + pathHtml() + '</ol></section>' +
-      '<div class="home-side">' + questionPanel() +
+  function progressPanel(p) {
+    return '<section class="tint home-status"><h2 class="home-label">Your progress</h2>' +
+      (p.total ? '<div class="status-num"><span class="count">' + p.done + '</span><small>of ' + p.total + ' sections studied</small></div>' +
+        '<div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div>'
+        : '<p class="status-none">No lessons to study here yet.</p>') + activityRow() + '</section>';
+  }
+  // One of the two cards on the hub. The whole card is one link: the action its button names.
+  function trackCard(t) {
+    var mods = trackMods(t.id), written = mods.filter(isReady), go = carryOn(t.id), p = overallProgress(t.id);
+    var cards = written.reduce(function (n, m) { return n + m.counts.cards; }, 0);
+    var meta = !written.length ? plural(mods.length, 'module') + ' planned'
+      : written.length < mods.length ? written.length + ' of ' + mods.length + ' modules written'
+      : plural(mods.length, 'module') + ' &middot; ' + plural(cards, 'flashcard');
+    var inner = '<div class="tc-head"><h2>' + esc(t.title) + '</h2><span class="tc-tag">' + esc(t.tag) + '</span></div>' +
+      '<p class="tc-sum">' + esc(t.summary) + '</p><p class="tc-meta">' + meta + '</p>' +
+      (go ? '<div class="tc-progress"><div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div><span class="tc-count">' + p.done + ' / ' + p.total + ' studied</span></div>' +
+        '<span class="btn btn-primary tc-action">' + esc(go.label) + '</span>' : '<p class="tc-soon">Coming soon</p>');
+    return '<li class="track-slot">' +
+      (go ? '<a class="track-card" data-track="' + t.id + '" href="' + go.href + '">' + inner + '</a>' : '<div class="track-card is-soon" data-track="' + t.id + '">' + inner + '</div>') +
+      (mods.length ? '<a class="tc-path" href="#' + t.id + '">' + esc(t.title) + ' learning path &rarr;</a>' : '') + '</li>';
+  }
+  function paintHub() {
+    var p = overallProgress();
+    view.innerHTML = '<div class="home hub"><header class="home-head"><h1>Java Hub</h1>' +
+      '<p class="lede">Java Core and the Spring course that builds on it, explained for interviews, with your progress in both.</p></header>' +
+      '<ul class="track-cards">' + TRACKS.map(trackCard).join('') + '</ul>' +
+      '<div class="hub-lower">' + progressPanel(p) + questionPanel('') + '</div></div>';
+    document.title = 'Java Hub';
+    window.scrollTo(0, 0);
+    introHome(p.done);
+  }
+  function paintTrack(track) {
+    var written = trackMods(track.id).filter(isReady);
+    var p = overallProgress(track.id), cards = 0, tables = 0, go = carryOn(track.id);
+    written.forEach(function (m) { cards += m.counts.cards; tables += m.counts.tables; });
+    view.innerHTML = '<div class="home track-page" data-track="' + track.id + '">' +
+      '<div class="home-top"><header class="home-head"><h1>' + esc(track.title) + '</h1>' +
+      '<p class="lede">' + esc(track.lede) + '</p>' +
+      '<div class="status-actions">' + (go ? '<a class="btn btn-primary" href="' + go.href + '">' + esc(go.label) + '</a>' : '<p class="tc-soon">Coming soon</p>') + '</div></header>' +
+      progressPanel(p) + '</div>' +
+      '<div class="home-grid"><section class="path"><h2>Learning path</h2><ol class="stations">' + pathHtml(track) + '</ol></section>' +
+      '<div class="home-side">' + questionPanel(track.id) +
       '<section><h2 class="home-label">Revision tools</h2><div class="tool-links">' +
-      '<a class="tool-link" href="#flashcards">Interview flashcards <span>' + cards + ' cards</span></a>' +
-      '<a class="tool-link" href="#tables">Comparison tables <span>' + tables + ' tables</span></a>' +
-      '<a class="tool-link" href="#home" id="focus-search">Search everything <span>press /</span></a></div></section>' +
+      '<a class="tool-link" href="#flashcards">Interview flashcards <span>' + plural(cards, 'card') + '</span></a>' +
+      '<a class="tool-link" href="#tables">Comparison tables <span>' + plural(tables, 'table') + '</span></a>' +
+      '<a class="tool-link" href="#' + track.id + '" id="focus-search">Search everything <span>press /</span></a></div></section>' +
       '<section><h2 class="home-label">How a lesson is marked up</h2><ul class="legend">' +
-      LEGEND.map(function (l) { return '<li style="--c:var(--' + l[0] + ')"><b>' + l[1] + '</b>' + l[2] + '</li>'; }).join('') +
+      (LEGEND[track.id] || LEGEND.core).map(function (l) { return '<li style="--c:var(--' + l[0] + ')"><b>' + l[1] + '</b>' + l[2] + '</li>'; }).join('') +
       '</ul></section></div></div></div>';
-    document.title = 'Java Core Handbook';
+    document.title = track.title + ' · Java Hub';
     window.scrollTo(0, 0);
     introHome(p.done);
   }
@@ -533,14 +625,13 @@
   }
   function renderModule(seq, mod, anchor) {
     var sameModule = current.view === 'module' && current.mod === mod.id && view.querySelector('.module[data-mod="' + mod.id + '"]');
-    current = { view: 'module', mod: mod.id };
-    if (sameModule) { paintSidebar(); goTo(anchor); playVisibleFigures(); return; }
+    if (sameModule) { enter('module', mod.id, mod.track); goTo(anchor); playVisibleFigures(); return; }
     leaveModule();
-    paintSidebar();
+    enter('module', mod.id, mod.track);
     swapWhenLoaded(seq, mod.id, 'modules/' + mod.id + '.json', 'Loading ' + esc(mod.title) + '…',
       'This module could not be loaded. Check your connection and reload the page.', function (sections) {
       var c = mod.counts, p = modProgress(mod);
-      var h = '<article class="module" data-mod="' + mod.id + '"><header class="mod-head"><p class="eyebrow">Module ' + mod.n + '</p><h1>' + esc(mod.title) + '</h1><p class="lede">' + esc(mod.summary) + '</p>' +
+      var h = '<article class="module" data-mod="' + mod.id + '"><header class="mod-head"><p class="eyebrow">' + esc(modName(mod)) + '</p><h1>' + esc(mod.title) + '</h1><p class="lede">' + esc(mod.summary) + '</p>' +
         '<div class="mod-meta"><span>' + c.sections + ' sections</span><span>about ' + Math.round(c.minutes / 60 * 10) / 10 + ' hours</span><span>' + c.diagrams + ' diagrams</span><span>' + c.tables + ' comparison tables</span><span>' + c.cards + ' interview Q&amp;As</span></div>' +
         '<div class="mod-progress"><div class="bar"><span id="mod-bar" style="width:' + pct(p.done, p.total) + '%"></span></div><span id="mod-bar-text">' + countHtml(p.done, p.total) + '</span></div></header>';
       sections.forEach(function (s, i) {
@@ -556,11 +647,11 @@
           (s.kind !== 'refs' ? '<button type="button" class="done-btn" data-done="' + s.id + '" aria-pressed="' + (progress[s.id] ? 'true' : 'false') + '">' +
             '<svg class="done-mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path pathLength="1" d="M4.6 8.3l2.3 2.3 4.5-4.8"/></svg>' +
             '<span>' + (progress[s.id] ? 'Studied' : 'Mark as studied') + '</span></button>' : '<span></span>') +
-          (next ? '<a class="next-link" href="#' + next.id + '">Next: ' + esc(next.title) + ' &rarr;</a>' : '<a class="next-link" href="#home">Back to overview</a>') +
+          (next ? '<a class="next-link" href="#' + next.id + '">Next: ' + esc(next.title) + ' &rarr;</a>' : '<a class="next-link" href="#' + mod.track + '">Back to overview</a>') +
           '</div></section>';
       });
       view.innerHTML = h + '</article>';
-      document.title = mod.title + ' · Java Core Handbook';
+      document.title = mod.title + ' · Java Hub';
       view.querySelectorAll('[data-qa-tools]').forEach(applyQaFilter);
       var at = anchor && document.getElementById(anchor), inSec = at && at.closest('.sec');
       paintRail(mod);
@@ -597,8 +688,9 @@
       var s = mod.sections.filter(function (x) { return inBand[x.id]; }).pop();
       if (!s) return;
       if (s.id !== activeSec) { activeSec = s.id; applyActive(true); paintRailList(s.id, true); }
-      lastSeen = { id: s.id, title: s.title, mod: mod.id };
+      lastSeen = lastByTrack[mod.track] = { id: s.id, title: s.title, mod: mod.id };
       store.set(K_LAST, lastSeen);
+      store.set(K_LAST_TRACKS, lastByTrack);
     }, { rootMargin: '-15% 0px -70% 0px' });
     view.querySelectorAll('.sec').forEach(function (s) { spy.observe(s); });
   }
@@ -630,7 +722,7 @@
     var bar = document.getElementById('mod-bar');
     if (bar) { bar.style.width = pct(p.done, p.total) + '%'; setCount(document.getElementById('mod-bar-text'), p.done, p.total, how); }
     paintSidebar();
-    paintOverall(how);
+    paintTopbar(how);
 
     // the sidebar was just rebuilt: animate only what this click changed
     var tick = sidebar.querySelector('.sec-link[data-sec="' + id + '"] .tick');
@@ -645,8 +737,8 @@
     if (p.done === p.total) {
       var badge = sidebar.querySelector('.mod-row[data-mod="' + mod.id + '"] .mod-badge');
       if (badge) { draw(badge.querySelector('circle'), '--t-slow'); draw(badge.querySelector('path'), '--t-base', ms('--t-slow')); }
-      var finished = MODS.filter(function (m) { if (!m.ready) return false; var q = modProgress(m); return q.done === q.total; }).length;
-      showToast('Module ' + mod.n + ' complete. ' + finished + ' of ' + MODS.length + ' modules done.');
+      var mine = trackMods(mod.track);
+      showToast(modName(mod) + ' complete. ' + mine.filter(isComplete).length + ' of ' + mine.length + ' modules done.');
     }
   }
 
@@ -687,28 +779,52 @@
     if (t.closest('#focus-search')) { e.preventDefault(); searchInput.focus(); }
   });
 
+  // ---------- track filter (flashcards and tables) ----------
+  function inTrack(filter, trackId) { return filter === 'both' || filter === trackId; }
+  function trackFilter(attr, chosen) {
+    var options = TRACKS.map(function (t) { return [t.id, shortName(t)]; }).concat([['both', 'Both']]);
+    return '<div class="track-row"><div class="segmented track-filter" role="group" aria-label="Track">' + options.map(function (o) {
+      return '<button type="button" data-' + attr + '="' + o[0] + '" aria-pressed="' + (o[0] === chosen) + '">' + esc(o[1]) + '</button>';
+    }).join('') + '</div></div>';
+  }
+  // the view was rebuilt: keep the keyboard on the button that was pressed
+  function refocus(selector) { var b = view.querySelector(selector); if (b) b.focus({ preventScroll: true }); }
+
   // ---------- comparison tables ----------
+  var tvTrack = 'core', tvData = null;
   function renderTables(seq) {
-    current = { view: 'tables', mod: null };
     leaveModule();
-    paintSidebar();
+    enter('tables', null);
+    tvTrack = activeTrack;   // opens on the active track, whatever was chosen last time
     swapWhenLoaded(seq, 'tables', 'data/tables.json', 'Loading comparison tables…', 'The tables could not be loaded. Reload the page to try again.', function (tables) {
-      var h = '<div class="tables-view"><header><p class="eyebrow">Revision tool</p><h1>Comparison tables</h1><p class="lede">Every side-by-side comparison from the lessons in one place, each with when to use which option.</p></header>';
-      if (!tables.length) h += '<p class="loading">No comparison tables yet.</p>';
-      MODS.forEach(function (m) {
-        var mine = tables.filter(function (t) { return t.m === m.id; });
-        if (!mine.length) return;
-        h += '<section class="tv-group"><h2>' + m.n + ' &middot; ' + esc(m.title) + '</h2>';
-        mine.forEach(function (t) {
-          h += '<div class="tv-item prose" id="' + t.id + '-all">' + t.html + '<a class="tv-open" href="#' + t.id + '">Open in lesson: ' + esc(t.secTitle) + ' &rarr;</a></div>';
-        });
-        h += '</section>';
-      });
-      view.innerHTML = h + '</div>';
-      document.title = 'Comparison tables · Java Core Handbook';
+      tvData = tables;
+      paintTables();
+      document.title = 'Comparison tables · Java Hub';
       window.scrollTo(0, 0);
     });
   }
+  function paintTables() {
+    var h = '<div class="tables-view"><header><p class="eyebrow">Revision tool</p><h1>Comparison tables</h1><p class="lede">Every side-by-side comparison from the lessons in one place, each with when to use which option.</p></header>' +
+      '<div class="fc-filters">' + trackFilter('tv-track', tvTrack) + '</div>';
+    var groups = '';
+    MODS.forEach(function (m) {
+      var mine = tvData.filter(function (t) { return t.m === m.id; });
+      if (!mine.length || !inTrack(tvTrack, m.track)) return;
+      groups += '<section class="tv-group"><h2>' + (tvTrack === 'both' ? esc(trackById(m.track).title) + ' &middot; ' : '') + m.n + ' &middot; ' + esc(m.title) + '</h2>';
+      mine.forEach(function (t) {
+        groups += '<div class="tv-item prose" id="' + t.id + '-all">' + t.html + '<a class="tv-open" href="#' + t.id + '">Open in lesson: ' + esc(t.secTitle) + ' &rarr;</a></div>';
+      });
+      groups += '</section>';
+    });
+    view.innerHTML = h + (groups || '<p class="loading">No comparison tables here yet.</p>') + '</div>';
+  }
+  view.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-tv-track]');
+    if (!b || current.view !== 'tables' || !tvData) return;
+    tvTrack = b.dataset.tvTrack;
+    paintTables();
+    refocus('[data-tv-track="' + tvTrack + '"]');
+  });
 
   // ---------- flashcards ----------
   var fcState = null;
@@ -716,24 +832,26 @@
   function pickCards(modId) { var f = store.get(K_FC, {}); f.mod = modId; store.set(K_FC, f); fcState = null; }
   function shuffle(a) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var x = a[i]; a[i] = a[j]; a[j] = x; } return a; }
   function renderFlashcards(seq) {
-    current = { view: 'flashcards', mod: null };
     leaveModule();
-    paintSidebar();
+    enter('flashcards', null);
     swapWhenLoaded(seq, 'flashcards', 'data/cards.json', 'Loading flashcards…', 'The flashcards could not be loaded. Reload the page to try again.', function (cards) {
       if (!fcState) {
         var f = store.get(K_FC, {});
         fcState = { mod: f.mod || 'all', level: f.level || 'all', hot: !!f.hot, deck: f.deck || 'all', order: null, i: 0, flipped: false };
       }
       fcState.cards = cards;
+      fcState.track = activeTrack;   // opens on the active track, whatever was chosen last time
       buildDeck(false);
       paintFlashcards();
-      document.title = 'Interview flashcards · Java Core Handbook';
+      document.title = 'Interview flashcards · Java Hub';
       window.scrollTo(0, 0);
     });
   }
+  function trackCards() { return fcState.cards.filter(function (c) { return inTrack(fcState.track, c.track); }); }
   function buildDeck(doShuffle) {
-    var s = fcState;
-    var ids = s.cards.filter(function (c) {
+    var s = fcState, chosen = modById(s.mod);
+    if (s.mod !== 'all' && !(chosen && inTrack(s.track, chosen.track))) s.mod = 'all';   // that module is filtered out
+    var ids = trackCards().filter(function (c) {
       return (s.mod === 'all' || c.m === s.mod) && (s.level === 'all' || c.level === s.level) && (!s.hot || c.hot) &&
         (s.deck === 'all' || (s.deck === 'todo' && cardMarks[c.id] !== 'known') || (s.deck === 'again' && cardMarks[c.id] === 'again'));
     }).map(function (c) { return c.id; });
@@ -745,11 +863,11 @@
     var id = fcState.order[fcState.i];
     return fcState.cards.filter(function (c) { return c.id === id; })[0];
   }
-  function knownCount() { return fcState.cards.filter(function (c) { return cardMarks[c.id] === 'known'; }).length; }
+  function knownCount() { return trackCards().filter(function (c) { return cardMarks[c.id] === 'known'; }).length; }
   function cardHtml(c) {
     var s = fcState, mod = modById(c.m);
     var chips = '<span class="lvl lvl-' + c.level + '">' + c.level + '</span>' + (c.hot ? ' <span class="badge badge-hot">hot</span>' : '') + (c.trap ? ' <span class="badge badge-trap">trap</span>' : '');
-    return '<div class="fc-side"><span>' + (s.flipped ? 'Answer' : 'Question') + ' &middot; ' + mod.n + ' ' + esc(mod.title) + '</span><span>' + chips + '</span></div>' +
+    return '<div class="fc-side"><span>' + (s.flipped ? 'Answer' : 'Question') + ' &middot; ' + (s.track === 'both' ? esc(shortName(trackById(c.track))) + ' ' : '') + mod.n + ' ' + esc(mod.title) + '</span><span>' + chips + '</span></div>' +
       '<div class="fc-q' + (c.code ? ' has-code' : '') + '">' + c.q + '</div>' + (c.code ? '<div class="fc-code prose">' + c.code + '</div>' : '') +
       (s.flipped ? '<div class="fc-answer prose">' + c.a + '<div class="fc-src">Study further: ' + c.src + ' &middot; <a href="#' + c.id + '">open in lesson</a></div></div>' : '<div class="fc-hint">Click the card or press Space to see the answer</div>');
   }
@@ -759,14 +877,22 @@
     var s = fcState;
     var opt = function (v, label, cur) { return '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + label + '</option>'; };
     var chip = function (attr, v, label, on) { return '<button type="button" class="chip" data-' + attr + '="' + v + '" aria-pressed="' + (on ? 'true' : 'false') + '">' + label + '</button>'; };
-    var h = '<div class="flashcards"><header><p class="eyebrow">Revision tool</p><h1>Interview flashcards</h1><p class="lede">Answer out loud first, then flip the card. <span id="fc-known">' + knownCount() + '</span> of ' + s.cards.length + ' cards marked as known.</p></header>' +
-      '<div class="fc-filters"><label class="fc-keys" for="fc-mod">Module</label><select id="fc-mod">' + opt('all', 'All modules', s.mod) +
-      MODS.filter(function (m) { return m.ready && m.counts.cards; }).map(function (m) { return opt(m.id, m.n + ' · ' + esc(m.title), s.mod); }).join('') + '</select>' +
+    var moduleOptions = function (t) {
+      return trackMods(t.id).filter(function (m) { return m.ready && m.counts.cards; }).map(function (m) { return opt(m.id, m.n + ' · ' + esc(m.title), s.mod); }).join('');
+    };
+    var options = s.track === 'both'
+      ? TRACKS.map(function (t) { var o = moduleOptions(t); return o ? '<optgroup label="' + esc(t.title) + '">' + o + '</optgroup>' : ''; }).join('')
+      : moduleOptions(trackById(s.track));
+    var total = trackCards().length;
+    var h = '<div class="flashcards"><header><p class="eyebrow">Revision tool</p><h1>Interview flashcards</h1><p class="lede">Answer out loud first, then flip the card. <span id="fc-known">' + knownCount() + '</span> of ' + total + ' cards marked as known.</p></header>' +
+      '<div class="fc-filters">' + trackFilter('fc-track', s.track) +
+      '<span class="fc-pair"><label class="fc-keys" for="fc-mod">Module</label><select id="fc-mod">' + opt('all', 'All modules', s.mod) + options + '</select></span>' +
       chip('fc-level', 'all', 'All levels', s.level === 'all') + chip('fc-level', 'fresher', 'Fresher', s.level === 'fresher') + chip('fc-level', 'junior', 'Junior', s.level === 'junior') + chip('fc-level', 'mid', 'Mid', s.level === 'mid') +
       chip('fc-hot', '1', 'Hot only', s.hot) +
-      '<label class="fc-keys" for="fc-deck">Show</label><select id="fc-deck">' + opt('all', 'All cards', s.deck) + opt('todo', 'Not yet known', s.deck) + opt('again', 'Marked "review again"', s.deck) + '</select></div>';
+      '<span class="fc-pair"><label class="fc-keys" for="fc-deck">Show</label><select id="fc-deck">' + opt('all', 'All cards', s.deck) + opt('todo', 'Not yet known', s.deck) + opt('again', 'Marked "review again"', s.deck) + '</select></span></div>';
     if (!s.order.length) {
-      h += '<div class="panel">No cards match these filters.</div>';
+      h += '<div class="panel">' + (total ? 'No cards match these filters.'
+        : 'No ' + esc(trackById(s.track) ? trackById(s.track).title : '') + ' flashcards yet. Choose another track above.') + '</div>';
     } else {
       h += '<div class="fc-stage"><div class="fc-scene"><div class="fc-card" id="fc-card" role="button" tabindex="0" aria-label="Flashcard. Press Space to flip."></div></div>' +
         '<div class="fc-controls"><button type="button" class="btn" data-fc="prev">&larr; Previous</button><span class="fc-pos"></span><button type="button" class="btn" data-fc="next">Next &rarr;</button>' +
@@ -866,6 +992,8 @@
     if (current.view !== 'flashcards' || !fcState) return;
     var b = e.target.closest('[data-fc]');
     if (b) { fcAction(b.dataset.fc); return; }
+    var tr = e.target.closest('[data-fc-track]');
+    if (tr) { fcState.track = tr.dataset.fcTrack; buildDeck(false); paintFlashcards(); refocus('[data-fc-track="' + fcState.track + '"]'); return; }
     var lv = e.target.closest('[data-fc-level]');
     if (lv) { fcState.level = lv.dataset.fcLevel; buildDeck(false); paintFlashcards(); return; }
     if (e.target.closest('[data-fc-hot]')) { fcState.hot = !fcState.hot; buildDeck(false); paintFlashcards(); return; }
@@ -925,7 +1053,8 @@
     var item = function (hit) {
       var r = hit.r, mod = modById(r.m), p = r._text.indexOf(toks[0]);
       var start = Math.max(0, p - 60), snip = (start > 0 ? '…' : '') + r.text.slice(start, start + 170) + '…';
-      return '<a class="sr-item" role="option" data-idx="' + (idx++) + '" href="#' + r.id + '"><div class="sr-title">' + highlight(r.title, toks) + '<span class="sr-where">' + mod.n + ' ' + esc(mod.title) + '</span></div><div class="sr-snip">' + highlight(snip, toks) + '</div></a>';
+      var other = r.track !== activeTrack ? esc(trackById(r.track).title) + ' &middot; ' : '';
+      return '<a class="sr-item" role="option" data-idx="' + (idx++) + '" href="#' + r.id + '"><div class="sr-title">' + highlight(r.title, toks) + '<span class="sr-where">' + other + mod.n + ' ' + esc(mod.title) + '</span></div><div class="sr-snip">' + highlight(snip, toks) + '</div></a>';
     };
     if (secs.length) h += '<div class="sr-group">Lessons</div>' + secs.map(item).join('');
     if (qas.length) h += '<div class="sr-group">Interview questions</div>' + qas.map(item).join('');
@@ -978,11 +1107,15 @@
     fcSettle();
     if (h === 'flashcards') return renderFlashcards(seq);
     if (h === 'tables') return renderTables(seq);
-    var m = /^(m\d\d)(-.+)?$/.exec(h), mod = m && modById(m[1]);
+    if (trackById(h)) return renderTrack(seq, h);
+    var m = /^([a-z])\d\d(-.+)?$/.exec(h), mod = m && modById(h.slice(0, 3));
     if (mod && mod.ready) return renderModule(seq, mod, h);
+    // a planned or missing module goes to the overview of its track
+    var track = m && TRACKS.filter(function (t) { return t.prefix === m[1]; })[0];
+    if (track) return renderTrack(seq, track.id);
     renderHome(seq);
   }
   window.addEventListener('hashchange', route);
-  paintOverall();
+  paintTopbar();
   route();
 })();
