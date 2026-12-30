@@ -604,40 +604,74 @@
     introHome(p.done);
   }
 
-  // ---------- "On this page" rail (module pages; CSS shows it on wide screens only) ----------
+  // ---------- section marks at the right edge, with a panel of titles and progress (module pages) ----------
   var layout = document.getElementById('layout'), rail = document.getElementById('rail');
-  var railSec = null, railHeads = [];
-  function clearRail() { layout.classList.remove('has-rail'); rail.innerHTML = ''; railSec = null; railHeads = []; }
-  function paintRail(mod) {
-    var corner = mod.sections.filter(function (s) { return s.kind === 'interview'; })[0];
-    rail.innerHTML = '<h2 class="rail-title">On this page</h2><ul class="rail-list"></ul>' +
-      '<h2 class="rail-title">Practise this module</h2><ul class="rail-links">' +
-      (mod.counts.cards ? '<li><a href="#flashcards" data-fc-mod="' + mod.id + '">Flashcards (' + mod.counts.cards + ')</a></li>' : '') +
-      (corner ? '<li><a href="#' + corner.id + '">Interview Corner</a></li>' : '') + '</ul>';
-    layout.classList.add('has-rail');
+  var railSec = null, railHeads = [], railMod = null;
+  function openRail(open) {
+    rail.classList.toggle('is-open', open);
+    var b = rail.querySelector('.rail-ticks');
+    if (b) b.setAttribute('aria-expanded', String(open));
+    if (!open) return;
+    var on = rail.querySelector('.rail-sec.is-active'), panel = rail.querySelector('.rail-panel');
+    if (on) panel.scrollTop = on.offsetTop - panel.clientHeight / 3;
   }
+  function clearRail() { layout.classList.remove('has-rail'); rail.classList.remove('is-open'); rail.innerHTML = ''; railSec = null; railHeads = []; railMod = null; }
+  function paintRail(mod) {
+    railMod = mod;
+    rail.innerHTML = '<button type="button" class="rail-ticks" aria-label="Sections and progress" aria-expanded="false" aria-controls="rail-panel">' +
+      mod.sections.map(function (s) { return '<span class="rail-tick" data-sec="' + s.id + '"></span>'; }).join('') + '</button>' +
+      '<div class="rail-panel" id="rail-panel"><div class="rail-head"><div class="rail-count"></div><div class="bar"><span></span></div></div><ul>' +
+      mod.sections.map(function (s) {
+        return '<li><a class="rail-sec" href="#' + s.id + '" data-sec="' + s.id + '"><span class="tick" aria-hidden="true"></span><span>' + esc(s.title) + '</span></a></li>';
+      }).join('') + '</ul>' +
+      (mod.counts.cards ? '<ul class="rail-links"><li><a href="#flashcards" data-fc-mod="' + mod.id + '">Flashcards (' + mod.counts.cards + ')</a></li></ul>' : '') + '</div>';
+    layout.classList.add('has-rail');
+    paintRailProgress();
+  }
+  function paintRailProgress() {
+    if (!railMod) return;
+    var p = modProgress(railMod);
+    rail.querySelector('.rail-count').innerHTML = countHtml(p.done, p.total);
+    rail.querySelector('.rail-head .bar span').style.width = pct(p.done, p.total) + '%';
+    rail.querySelectorAll('[data-sec]').forEach(function (e) { e.classList.toggle('is-done', !!progress[e.dataset.sec]); });
+  }
+  rail.addEventListener('pointerenter', function (e) { if (e.pointerType !== 'touch') openRail(true); });
+  rail.addEventListener('pointerleave', function (e) { if (e.pointerType !== 'touch') openRail(false); });
+  rail.addEventListener('focusin', function (e) { if (e.target.matches(':focus-visible')) openRail(true); });
+  rail.addEventListener('focusout', function (e) { if (e.relatedTarget && !rail.contains(e.relatedTarget)) openRail(false); });
+  document.addEventListener('pointerdown', function (e) { if (!rail.contains(e.target)) openRail(false); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && rail.classList.contains('is-open')) openRail(false); });
   function headingText(h) {
     var copy = h.cloneNode(true);
     copy.querySelectorAll('.badge').forEach(function (b) { b.remove(); });
     return copy.textContent.trim();
   }
-  // The H3s of one section, or its title when it has none. Replaced only when the section changes.
-  function paintRailList(id, fade) {
-    var sec = document.getElementById(id), list = rail.querySelector('.rail-list');
-    if (!sec || !list || id === railSec) return;
+  // The section being read: its dash, its row, and its H3s listed under the row.
+  function paintRailList(id) {
+    var sec = document.getElementById(id);
+    if (!sec || !railMod || id === railSec) return;
     railSec = id;
-    var heads = Array.prototype.slice.call(sec.querySelectorAll('.prose h3'));
-    railHeads = heads.length ? heads : [sec];
-    var held = list.contains(document.activeElement);
-    list.innerHTML = railHeads.map(function (h, i) {
-      return '<li><button type="button" class="rail-item" data-head="' + i + '">' + esc(headingText(h === sec ? sec.querySelector('h2') : h)) + '</button></li>';
-    }).join('');
-    if (held) list.querySelector('button').focus({ preventScroll: true });
-    if (!fade) return;   // first paint: nothing to reset or fade
-    rail.scrollTop = 0;
-    animate(list, [{ opacity: 0 }, { opacity: 1 }], { duration: '--t-fast' });
+    railHeads = Array.prototype.slice.call(sec.querySelectorAll('.prose h3'));
+    var old = rail.querySelector('.rail-list'), held = old && old.contains(document.activeElement);
+    if (old) old.remove();
+    var row = null;
+    rail.querySelectorAll('[data-sec]').forEach(function (e) {
+      var on = e.dataset.sec === id;
+      e.classList.toggle('is-active', on);
+      if (on && e.classList.contains('rail-sec')) row = e;
+    });
+    if (row && railHeads.length) {
+      row.insertAdjacentHTML('afterend', '<ul class="rail-list">' + railHeads.map(function (h, i) {
+        return '<li><button type="button" class="rail-item" data-head="' + i + '">' + esc(headingText(h)) + '</button></li>';
+      }).join('') + '</ul>');
+    }
+    if (held) row.focus({ preventScroll: true });
   }
   rail.addEventListener('click', function (e) {
+    if (e.target.closest('.rail-ticks')) {   // a tap has no hover: it opens and closes the panel
+      if (e.pointerType === 'touch' || !rail.classList.contains('is-open')) openRail(!rail.classList.contains('is-open'));
+      return;
+    }
     var item = e.target.closest('[data-head]');
     if (item) {   // scroll only: heading ids are not routes, so the hash stays as it is
       var target = railHeads[item.dataset.head], d = target.closest('details');
@@ -723,7 +757,7 @@
       // the lowest section inside the reading band; when the band holds none, the last one stays
       var s = mod.sections.filter(function (x) { return inBand[x.id]; }).pop();
       if (!s) return;
-      if (s.id !== activeSec) { activeSec = s.id; applyActive(true); paintRailList(s.id, true); }
+      if (s.id !== activeSec) { activeSec = s.id; applyActive(true); paintRailList(s.id); }
       lastSeen = lastByTrack[mod.track] = { id: s.id, title: s.title, mod: mod.id };
       store.set(K_LAST, lastSeen);
       store.set(K_LAST_TRACKS, lastByTrack);
@@ -759,6 +793,7 @@
     if (bar) { bar.style.width = pct(p.done, p.total) + '%'; setCount(document.getElementById('mod-bar-text'), p.done, p.total, how); }
     paintSidebar();
     paintTopbar(how);
+    paintRailProgress();
 
     // the sidebar was just rebuilt: animate only what this click changed
     var tick = sidebar.querySelector('.sec-link[data-sec="' + id + '"] .tick');
