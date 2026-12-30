@@ -33,7 +33,31 @@
   // View Transitions only; every JS-staged effect checks REDUCED and otherwise just changes state.
   // Durations and easings are read from the tokens in styles.css, so there is one place to tune them.
   // ======================================================================
-  var REDUCED = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  // The system preference decides until the learner uses the Motion switch; then their choice does.
+  var K_MOTION = 'jch.motion.v1', SYSTEM = window.matchMedia('(prefers-reduced-motion: reduce)'), REDUCED = { matches: false };
+  function readMotion() { try { return JSON.parse(localStorage.getItem(K_MOTION)); } catch (e) { return null; } }
+  var motionChoice = readMotion();                               // 'on', 'off' or null
+  function motionSwitch() {
+    return '<button type="button" class="motion-switch" role="switch" data-motion-switch aria-checked="' + !REDUCED.matches + '"><span>Motion</span><span class="ms-track" aria-hidden="true"></span></button>';
+  }
+  function applyMotion() {
+    REDUCED.matches = motionChoice ? motionChoice === 'off' : SYSTEM.matches;
+    document.documentElement.dataset.motion = REDUCED.matches ? 'off' : 'on';
+    document.querySelectorAll('[data-motion-switch]').forEach(function (b) { b.setAttribute('aria-checked', String(!REDUCED.matches)); });
+  }
+  applyMotion();
+  document.querySelector('.topbar-in').insertAdjacentHTML('beforeend', motionSwitch());
+  SYSTEM.addEventListener('change', applyMotion);
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest && e.target.closest('[data-motion-switch]');
+    if (!b) return;
+    motionChoice = REDUCED.matches ? 'on' : 'off';
+    store.set(K_MOTION, motionChoice);
+    applyMotion();
+    // show at once what was switched on; diagrams on this page start drawing themselves too
+    if (REDUCED.matches) dropFigures();
+    else { burst(b.querySelector('.ms-track'), 8, 90); if (current.view === 'module') watchFigures(); }
+  });
   function canAnimate() { return !REDUCED.matches && !!Element.prototype.animate; }
   function token(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
   function ms(name) { return parseFloat(token(name)) || 0; }
@@ -110,6 +134,18 @@
     cells.forEach(function (c) { if (c.y - top > 24) { row++; top = c.y; } c.row = row; });
     return cells.sort(function (a, b) { return a.row - b.row || a.x - b.x; });
   }
+  // A plain line runs from its start to its end, then its arrowhead and label appear. Dashed lines only fade.
+  function drawLink(g, delay) {
+    var line = g.querySelector('path'), dashed = line.getAttribute('stroke-dasharray') || line.style.strokeDasharray;
+    var len = dashed ? 0 : line.getTotalLength();
+    if (!len) { animate(g, [{ opacity: 0 }, { opacity: 1 }], { delay: delay, fill: 'backwards' }); return; }
+    animate(line, [{ strokeDasharray: len + ' ' + len, strokeDashoffset: len }, { strokeDasharray: len + ' ' + len, strokeDashoffset: 0 }],
+      { duration: '--t-slow', delay: delay, fill: 'backwards' });
+    animate(g, [{ opacity: 0 }, { opacity: 1 }], { duration: 1, delay: delay, fill: 'backwards' });
+    g.querySelectorAll('path:not([fill="none"]), foreignObject, text').forEach(function (n) {
+      animate(n, [{ opacity: 0 }, { opacity: 1 }], { duration: '--t-fast', delay: delay + ms('--t-slow') * .7, fill: 'backwards' });
+    });
+  }
   function assemble(fig) {
     try {
       var shapes = [], links = [];
@@ -119,19 +155,21 @@
         var box = cellBox(g);
         (isConnector(g) ? links : shapes).push({ g: g, x: box.x, y: box.y });
       });
-      var cells = readingOrder(shapes).concat(readingOrder(links));
-      // last delay + one --t-base stays within 600 ms whatever the cell count
-      var step = Math.min(30, 400 / Math.max(1, cells.length - 1));
-      cells.forEach(function (c, i) {
-        animate(c.g, [{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }],
+      // shapes arrive from the top left corner outwards, then the connectors are drawn between them; under a second in all
+      var step = Math.min(45, 360 / Math.max(1, shapes.length)), after = shapes.length * step + 60;
+      shapes.sort(function (a, b) { return a.x + a.y - b.x - b.y; }).forEach(function (c, i) {
+        animate(c.g, [{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'translateY(0)' }],
           { delay: i * step, fill: 'backwards' });
       });
+      var gap = Math.min(40, 240 / Math.max(1, links.length));
+      readingOrder(links).forEach(function (c, i) { drawLink(c.g, after + i * gap); });
     } catch (e) { /* the figure simply stays as it is */ }
   }
   function playFigure(fig) {
     if (!figPlayed || figPlayed.has(fig)) return;
     figPlayed.add(fig);
     figObserver.unobserve(fig);
+    fig.classList.remove('is-waiting');
     assemble(fig);
   }
   // Figures already on screen start in the same frame as the render or jump, so they never blink.
@@ -143,30 +181,84 @@
       if (r.height && r.top < window.innerHeight && r.bottom > 0) playFigure(fig);
     });
   }
-  function dropFigures() { if (figObserver) figObserver.disconnect(); figObserver = figPlayed = null; }
+  function dropFigures() {
+    view.querySelectorAll('.is-waiting').forEach(function (f) { f.classList.remove('is-waiting'); });
+    if (figObserver) figObserver.disconnect(); figObserver = figPlayed = null;
+  }
   function watchFigures() {
     dropFigures();
     if (!canAnimate() || !('IntersectionObserver' in window) || !window.WeakSet) return;
     figPlayed = new WeakSet();
     figObserver = new IntersectionObserver(function (entries) {
       entries.forEach(function (en) { if (en.isIntersecting) playFigure(en.target); });
-    }, { rootMargin: '0px 0px 48px 0px' });
-    view.querySelectorAll('figure.diagram').forEach(function (f) { figObserver.observe(f); });
+    }, { rootMargin: '0px 0px -15% 0px' });   // far enough in to be watched; the frame waits empty until then
+    view.querySelectorAll('figure.diagram').forEach(function (f) { f.classList.add('is-waiting'); figObserver.observe(f); });
     playVisibleFigures();
   }
+
+  // Finishing something throws a handful of code tokens from the button that did it.
+  var TOKENS = ['{ }', ';', '( )', '->', '@', '//', '" "', '::', '<T>', '&&'], TOKEN_INKS = ['--accent', '--hot', '--good', '--alt'];
+  function burst(from, count, reach) {
+    if (!from || !canAnimate()) return;
+    var r = from.getBoundingClientRect();
+    for (var i = 0; i < count; i++) {
+      var bit = el('<span class="burst" aria-hidden="true"></span>');
+      bit.textContent = TOKENS[i % TOKENS.length];
+      bit.style.cssText = 'left:' + (r.left + r.width / 2 - 10) + 'px;top:' + (r.top - 4) + 'px;color:' + token(TOKEN_INKS[i % TOKEN_INKS.length]);
+      document.body.appendChild(bit);
+      // an upward fan, then a short fall; downwards when the button sits at the top of the window
+      var angle = Math.PI * (.12 + .76 * (i + Math.random() * .8) / count), far = reach * (.6 + Math.random() * .4);
+      var x = -Math.cos(angle) * far, y = -Math.sin(angle) * far * (r.top < 100 ? -1 : 1), turn = (Math.random() - .5) * 220;
+      var run = animate(bit, [
+        { transform: 'translate(0,0) scale(.4)', opacity: 1, easing: 'cubic-bezier(.1,.7,.3,1)' },
+        { transform: 'translate(' + x + 'px,' + y + 'px) rotate(' + turn * .6 + 'deg) scale(1)', opacity: 1, offset: .5, easing: 'cubic-bezier(.5,0,.9,.6)' },
+        { transform: 'translate(' + x * 1.15 + 'px,' + (y + reach * .6) + 'px) rotate(' + turn + 'deg) scale(.9)', opacity: 0 }
+      ], { duration: 800 + Math.random() * 300, easing: 'linear', fill: 'forwards' });
+      run.onfinish = run.oncancel = function (b) { return function () { b.remove(); }; }(bit);
+    }
+  }
+  // Blocks arrive one after another.
+  function stagger(nodes, step, rise) {
+    Array.prototype.forEach.call(nodes, function (n, i) {
+      animate(n, [{ opacity: 0, transform: 'translateY(' + rise + 'px)' }, { opacity: 1, transform: 'none' }], { duration: '--t-bar', delay: i * step, fill: 'backwards' });
+    });
+  }
+
+  // How far in a page is: the hub, a track, its modules in order. Decides which side the next page enters from.
+  function depth(key) {
+    if (key === 'home') return 0;
+    if (trackById(key)) return 1;
+    var at = MODS.indexOf(modById(key));
+    return at < 0 ? null : 2 + at;
+  }
+  // A clicked station or ticket hands its title over to the page it opens.
+  var titleFrom = null;
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a.station-link, a.tk-go');
+    titleFrom = a ? (a.querySelector('h4') || a.closest('.ticket').querySelector('h2')) : null;
+  }, true);
 
   // Page changes go through one place: the content cross-fades, and the last navigation wins.
   var navSeq = 0, shownKey = null, vt = null;
   function swapView(seq, key, paint, onError) {
+    var from = titleFrom, root = document.documentElement;
+    titleFrom = null;
     function update() {
       if (seq !== navSeq) return;
       var before = view.getBoundingClientRect().top;
       clearRail();   // inside the swap, so the outgoing picture still has its own layout
+      root.classList.toggle('is-home', key === 'home');
       try { paint(); shownKey = key; } catch (e) { if (onError) onError(); else throw e; }
       // the outgoing picture stays where it was on screen even though the page has scrolled
-      if (vt) document.documentElement.style.setProperty('--vt-shift', (before - view.getBoundingClientRect().top) + 'px');
+      if (!vt) return;
+      root.style.setProperty('--vt-shift', (before - view.getBoundingClientRect().top) + 'px');
+      var h1 = from && view.querySelector('h1');
+      if (h1 && h1.getBoundingClientRect().bottom > 0) h1.style.viewTransitionName = 'page-title';
     }
     if (!document.startViewTransition || REDUCED.matches || shownKey === null || shownKey === key) { update(); return; }
+    var was = depth(shownKey), now = depth(key);
+    if (was !== null && now !== null) root.dataset.dir = now > was ? 'fwd' : 'back';
+    if (from && view.contains(from)) from.style.viewTransitionName = 'page-title'; else from = null;
     var t = vt = document.startViewTransition(update);
     var quiet = function () { /* a skipped transition rejects; that is expected */ };
     t.ready.catch(quiet);
@@ -174,7 +266,10 @@
     t.finished.catch(quiet).then(function () {
       if (vt !== t) return;
       vt = null;
-      document.documentElement.style.removeProperty('--vt-shift');
+      root.style.removeProperty('--vt-shift');
+      delete root.dataset.dir;
+      var h1 = view.querySelector('h1');
+      if (h1) h1.style.viewTransitionName = '';
     });
   }
   // For views that need data: "Loading" appears only if the fetch is actually slow.
@@ -182,6 +277,7 @@
     var slow = setTimeout(function () {
       if (seq !== navSeq) return;
       clearRail();
+      document.documentElement.classList.remove('is-home');
       view.innerHTML = '<p class="loading">' + loading + '</p>';
       shownKey = 'loading';
     }, 150);
@@ -189,6 +285,7 @@
       clearTimeout(slow);
       if (seq !== navSeq) return;
       clearRail();
+      document.documentElement.classList.remove('is-home');
       view.innerHTML = '<p class="load-error">' + failed + '</p>';
       shownKey = 'error';
     }
@@ -346,7 +443,7 @@
     });
     // the rebuild drops keyboard focus: give it back to the same link, unless the drawer has closed
     var held = sidebar.contains(document.activeElement) && document.activeElement.getAttribute('href') ? document.activeElement : null;
-    sidebar.innerHTML = h + '</ul>';
+    sidebar.innerHTML = h + '</ul>' + motionSwitch();
     if (held && (window.innerWidth > 980 || sidebar.classList.contains('is-open'))) {
       var again = sidebar.querySelector('a.' + held.classList[0] + '[href="' + held.getAttribute('href') + '"]');
       if (again) again.focus({ preventScroll: true });
@@ -407,10 +504,14 @@
       });
     }
     var before = anchor && anchor.getBoundingClientRect().top;
+    var page = view.firstElementChild, x = page && page.getBoundingClientRect().left;
     navHidden = hidden;
     store.set(K_NAV, hidden ? 'hidden' : 'shown');
     shell.classList.toggle('nav-hidden', hidden);
     if (anchor) window.scrollBy({ top: anchor.getBoundingClientRect().top - before, behavior: 'instant' });
+    // the lesson keeps its width, so it can glide to its new place instead of jumping
+    if (page) animate(page, [{ transform: 'translateX(' + (x - page.getBoundingClientRect().left) + 'px)' }, { transform: 'none' }], { duration: '--t-page' });
+    if (!hidden) animate(sidebar, [{ opacity: 0, transform: 'translateX(-32px)' }, { opacity: 1, transform: 'none' }], { duration: '--t-page' });
     if (!hidden) {   // positions could not be measured while the list was hidden
       var ink = sidebar.querySelector('.sec-ink');
       if (ink) ink.hidden = true;
@@ -444,6 +545,9 @@
   function introHome(done) {
     var first = !homeSeen;
     homeSeen = true;
+    if (first) {
+      stagger(view.querySelectorAll('.hub-text > *, .ticket, .home-top > * > *'), 70, 18);
+    }
     if (!first || !done || !canAnimate()) return;
     var num = view.querySelector('.count'), bar = view.querySelector('.home-status .bar > span');
     var dur = ms('--t-bar'), t0 = null;
@@ -537,7 +641,9 @@
     dailyQuestion(scope);   // resets the steps first if midnight has passed
     qSteps[scope] = (qSteps[scope] || 0) + 1;
     var q = dailyQuestion(scope);
-    view.querySelector('.qotd-body').innerHTML = questionHtml(q, scope);
+    var body = view.querySelector('.qotd-body');
+    body.innerHTML = questionHtml(q, scope);
+    animate(body, [{ opacity: 0, transform: 'translateX(16px)' }, { opacity: 1, transform: 'none' }], {});
     view.querySelector('[data-q-open]').dataset.qOpen = q.id;
   }
   var LEGEND_KEY = ['accent', 'Key idea', 'The mental model to keep for the section.'],
@@ -556,29 +662,106 @@
         '<div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div>'
         : '<p class="status-none">No lessons to study here yet.</p>') + activityRow() + '</section>';
   }
-  // One of the two cards on the hub. The whole card is one link: the action its button names.
-  function trackCard(t) {
-    var mods = trackMods(t.id), written = mods.filter(isReady), go = carryOn(t.id), p = overallProgress(t.id);
-    var cards = written.reduce(function (n, m) { return n + m.counts.cards; }, 0);
-    var meta = !written.length ? plural(mods.length, 'module') + ' planned'
-      : written.length < mods.length ? written.length + ' of ' + mods.length + ' modules written'
-      : plural(mods.length, 'module') + ' &middot; ' + plural(cards, 'flashcard');
-    var inner = '<div class="tc-head"><h2>' + esc(t.title) + '</h2><span class="tc-tag">' + esc(t.tag) + '</span></div>' +
-      '<p class="tc-sum">' + esc(t.summary) + '</p><p class="tc-meta">' + meta + '</p>' +
-      (go ? '<div class="tc-progress"><div class="bar"><span style="width:' + pct(p.done, p.total) + '%"></span></div><span class="tc-count">' + p.done + ' / ' + p.total + ' studied</span></div>' +
-        '<span class="btn btn-primary tc-action">' + esc(go.label) + '</span>' : '<p class="tc-soon">Coming soon</p>');
-    return '<li class="track-slot">' +
-      (go ? '<a class="track-card" data-track="' + t.id + '" href="' + go.href + '">' + inner + '</a>' : '<div class="track-card is-soon" data-track="' + t.id + '">' + inner + '</div>') +
-      (mods.length ? '<a class="tc-path" href="#' + t.id + '">' + esc(t.title) + ' learning path &rarr;</a>' : '') + '</li>';
+  // ---------- hub: both tracks as one railway map ----------
+  // Each track takes two rows of seven columns: seven stations out, then back from the right.
+  // A dotted transfer joins the end of one track to the start of the next.
+  var MAP = { w: 1112, h: 500, x0: 66, step: 148, rows: [36, 164, 300, 428] }, mapSeen = false, rideFrame = 0;
+  function mapPlan() {
+    var at = {}, x0 = MAP.x0, right = x0 + 6 * MAP.step + 92, left = x0 - 46, lines = [], links = [];
+    TRACKS.forEach(function (t, k) {
+      var y = MAP.rows[2 * k], y2 = MAP.rows[2 * k + 1], end = x0;
+      trackMods(t.id).forEach(function (m, i) {
+        end = x0 + (i > 6 ? 13 - i : i) * MAP.step;
+        at[m.id] = { x: end, y: i > 6 ? y2 : y };
+      });
+      lines.push({ id: t.id, y: y, d: 'M' + x0 + ' ' + y + 'H' + (right - 30) + 'q30 0 30 30V' + (y2 - 30) + 'q0 30 -30 30H' + end });
+      var y3 = MAP.rows[2 * k + 2];
+      if (TRACKS[k + 1]) links.push('M' + end + ' ' + y2 + 'H' + (left + 30) + 'q-30 0 -30 30V' + (y3 - 30) + 'q0 30 30 30H' + x0);
+    });
+    // the whole ride as one path, which the train follows
+    var ride = lines.map(function (l, k) { return (k ? l.d.replace(/^M[\d. ]+/, '') : l.d) + (links[k] || '').replace(/^M[\d. ]+/, ''); }).join('');
+    return { at: at, lines: lines, links: links, ride: ride };
+  }
+  function mapHtml(plan) {
+    var box = 'viewBox="0 0 ' + MAP.w + ' ' + MAP.h + '" aria-hidden="true"';
+    var place = function (x, y) { return 'style="left:' + x / MAP.w * 100 + '%;top:' + y / MAP.h * 100 + '%"'; };
+    return '<svg ' + box + '>' + plan.links.map(function (d) { return '<path class="transfer" d="' + d + '"/>'; }).join('') +
+      plan.lines.map(function (l) { return '<path class="line line-' + l.id + '" d="' + l.d + '"/>'; }).join('') + '</svg>' +
+      '<svg class="over" ' + box + '><path class="ride" d="' + plan.ride + '"/><g class="train"><rect x="-21" y="-13" width="42" height="26" rx="9"/><rect class="pane" x="-12" y="-6" width="9" height="8" rx="2"/><rect class="pane" x="3" y="-6" width="9" height="8" rx="2"/></g></svg>' +
+      plan.lines.map(function (l) {
+        return '<a class="line-tag line-' + l.id + '" href="#' + l.id + '" ' + place(MAP.x0 - 14, l.y) + '>' + esc(trackById(l.id).title) + '</a>' + trackMods(l.id).map(function (m) {
+          var p = plan.at[m.id], full = isComplete(m);
+          return '<button type="button" class="stop line-' + l.id + (full ? ' is-done' : '') + '" data-stop="' + m.id + '" aria-pressed="false" ' + place(p.x, p.y) + '><i>' +
+            (full ? '<svg viewBox="0 0 12 12" role="img" aria-label="Complete"><path d="M2 6.5l2.8 2.8L10 3.5"/></svg>' : '') + '</i><span>' + esc(m.title) + '</span></button>';
+        }).join('');
+      }).join('');
+  }
+  function ticketHtml(m) {
+    var p = m.ready ? modProgress(m) : null, last = lastIn(m.track), here = last && last.mod === m.id;
+    return '<div class="tk-no">' + m.n + '<small>' + esc(shortName(trackById(m.track))) + '</small></div><div class="tk-body"><h2>' + esc(m.title) + '</h2><p>' + esc(m.summary) + '</p><div class="tk-foot">' +
+      (p ? '<span>' + p.done + ' / ' + p.total + ' studied, about ' + Math.round(m.counts.minutes / 60 * 10) / 10 + ' h</span><a class="tk-go" href="#' + (here ? last.id : m.id) + '">' + (p.done === p.total ? 'Read again' : p.done || here ? 'Continue' : 'Get on') + '</a>' : '<span>Coming soon</span>') + '</div></div>';
+  }
+  // Wires up the painted map: which stop is picked, its ticket, and the train that travels there.
+  var pickStop = null;
+  function startMap(plan) {
+    var ride = view.querySelector('.ride'), train = view.querySelector('.train'), ticket = view.querySelector('.ticket');
+    var length = ride.getTotalLength(), stopAt = {}, l = 0, now = 0;
+    MODS.forEach(function (m) {   // how far along the ride each stop lies; they come in order
+      var p = plan.at[m.id], off = function (d) { var q = ride.getPointAtLength(d); return Math.abs(q.x - p.x) + Math.abs(q.y - p.y); };
+      while (l < length && off(l) > 3) l += 3;
+      stopAt[m.id] = l = Math.min(l, length);
+    });
+    function put(d) {
+      now = d;
+      var p = ride.getPointAtLength(d), a = ride.getPointAtLength(Math.max(0, d - 2)), b = ride.getPointAtLength(Math.min(length, d + 2));
+      var turn = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
+      if (Math.abs(turn) > 90) turn += 180;   // never upside down on the way back
+      train.setAttribute('transform', 'translate(' + p.x + ' ' + p.y + ') rotate(' + turn + ')');
+    }
+    function travel(to) {
+      cancelAnimationFrame(rideFrame);
+      if (!canAnimate()) { put(to); return; }
+      var from = now, t0 = null, time = Math.min(1500, 450 + Math.abs(to - from) / 2);
+      rideFrame = requestAnimationFrame(function step(t) {
+        if (!train.isConnected) return;
+        if (t0 === null) t0 = t;
+        var k = Math.min(1, (t - t0) / time), e = k < .5 ? 4 * k * k * k : 1 - Math.pow(2 - 2 * k, 3) / 2;
+        put(from + (to - from) * e);
+        if (k < 1) rideFrame = requestAnimationFrame(step);
+      });
+    }
+    pickStop = function (id, quiet) {
+      var m = modById(id);
+      view.querySelectorAll('.stop').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.stop === id)); });
+      ticket.className = 'ticket line-' + m.track;
+      ticket.innerHTML = ticketHtml(m);
+      if (!quiet) animate(ticket.lastElementChild, [{ opacity: 0, transform: 'translateX(14px)' }, { opacity: 1, transform: 'none' }], {});
+      travel(stopAt[id]);
+    };
+    var start = currentStation(activeTrack) || trackMods(activeTrack)[0];
+    if (mapSeen) now = stopAt[start.id];   // the opening ride happens once per page load
+    put(now);
+    pickStop(start.id, true);
+    if (mapSeen) return;
+    mapSeen = true;
+    view.querySelectorAll('.map .line').forEach(function (path, i) {
+      var n = path.getTotalLength();
+      animate(path, [{ strokeDasharray: n + ' ' + n, strokeDashoffset: n }, { strokeDasharray: n + ' ' + n, strokeDashoffset: 0 }], { duration: 900, delay: i * 500, easing: '--ease-in-out', fill: 'backwards' });
+    });
+    view.querySelectorAll('.stop').forEach(function (b, i) {
+      animate(b, [{ opacity: 0, transform: 'scale(.7)' }, { opacity: 1, transform: 'none' }], { duration: 260, delay: 80 + i * 50, fill: 'backwards' });
+    });
   }
   function paintHub() {
-    var p = overallProgress();
-    view.innerHTML = '<div class="home hub"><header class="home-head"><h1>Java Hub</h1>' +
-      '<p class="lede">Java Core and the Spring course that builds on it, explained for interviews, with your progress in both.</p></header>' +
-      '<ul class="track-cards">' + TRACKS.map(trackCard).join('') + '</ul>' +
+    var p = overallProgress(), plan = mapPlan();
+    view.innerHTML = '<div class="home hub"><header class="hub-text"><h1>' + MODS.length + ' stops to a Java interview</h1>' +
+      '<p class="lede">Ride Java Core to the end of the line, then change to Spring. Pick any stop to see what is there.</p></header>' +
+      '<section class="ticket" aria-label="Chosen stop" aria-live="polite"></section>' +
+      '<div class="map">' + mapHtml(plan) + '</div>' +
       '<div class="hub-lower">' + progressPanel(p) + questionPanel('') + '</div></div>';
     document.title = 'Java Hub';
     window.scrollTo(0, 0);
+    startMap(plan);
     introHome(p.done);
   }
   function paintTrack(track) {
@@ -615,7 +798,7 @@
     var on = rail.querySelector('.rail-sec.is-active'), panel = rail.querySelector('.rail-panel');
     if (on) panel.scrollTop = on.offsetTop - panel.clientHeight / 3;
   }
-  function clearRail() { layout.classList.remove('has-rail'); rail.classList.remove('is-open'); rail.innerHTML = ''; railSec = null; railHeads = []; railMod = null; }
+  function clearRail() { document.documentElement.classList.remove('is-reading'); layout.classList.remove('has-rail'); rail.classList.remove('is-open'); rail.innerHTML = ''; railSec = null; railHeads = []; railMod = null; }
   function paintRail(mod) {
     railMod = mod;
     rail.innerHTML = '<button type="button" class="rail-ticks" aria-label="Sections and progress" aria-expanded="false" aria-controls="rail-panel">' +
@@ -626,7 +809,9 @@
       }).join('') + '</ul>' +
       (mod.counts.cards ? '<ul class="rail-links"><li><a href="#flashcards" data-fc-mod="' + mod.id + '">Flashcards (' + mod.counts.cards + ')</a></li></ul>' : '') + '</div>';
     layout.classList.add('has-rail');
+    document.documentElement.classList.add('is-reading');
     paintRailProgress();
+    animate(rail.firstElementChild, [{ opacity: 0 }, { opacity: 1 }], { delay: ms('--t-page'), fill: 'backwards' });   // after the page it belongs to
   }
   function paintRailProgress() {
     if (!railMod) return;
@@ -717,7 +902,7 @@
           (s.kind !== 'refs' ? '<button type="button" class="done-btn" data-done="' + s.id + '" aria-pressed="' + (progress[s.id] ? 'true' : 'false') + '">' +
             '<svg class="done-mark" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><path pathLength="1" d="M4.6 8.3l2.3 2.3 4.5-4.8"/></svg>' +
             '<span>' + (progress[s.id] ? 'Studied' : 'Mark as studied') + '</span></button>' : '<span></span>') +
-          (next ? '<a class="next-link" href="#' + next.id + '">Next: ' + esc(next.title) + ' &rarr;</a>' : '<a class="next-link" href="#' + mod.track + '">Back to overview</a>') +
+          (next ? '<a class="next-link" href="#' + next.id + '">Next: ' + esc(next.title) + ' <span class="arrow">&rarr;</span></a>' : '<a class="next-link" href="#' + mod.track + '">Back to overview</a>') +
           '</div></section>';
       });
       view.innerHTML = h + '</article>';
@@ -728,6 +913,12 @@
       paintRailList(inSec ? inSec.id : sections[0].id);
       startSpy(mod);
       goTo(anchor);
+      view.querySelectorAll('figure.diagram').forEach(function (f) {
+        var canvas = f.querySelector('.diagram-canvas');
+        if (!canvas || !canvas.querySelector('svg')) return;
+        canvas.classList.add('can-zoom');
+        f.appendChild(el('<button type="button" class="zoom-btn" data-zoom>Enlarge</button>'));
+      });
       watchFigures();
     });
   }
@@ -738,6 +929,27 @@
     requestAnimationFrame(function () { requestAnimationFrame(function () {
       list.forEach(function (d) { d.classList.remove('no-anim'); });
     }); });
+  }
+
+  // A diagram grows from its place on the page into a large view. Escape, the button or the backdrop closes it.
+  var zoom = null;
+  function openZoom(fig) {
+    var svg = fig.querySelector('.diagram-canvas svg'), cap = fig.querySelector('figcaption'), from = svg.getBoundingClientRect();
+    if (!zoom) {
+      zoom = el('<dialog class="zoom" aria-label="Enlarged diagram"><div class="zoom-head"><span></span><button type="button" class="btn">Close</button></div><div class="zoom-body"></div></dialog>');
+      document.body.appendChild(zoom);
+      zoom.addEventListener('click', function (e) { if (e.target === zoom || e.target.closest('button')) zoom.close(); });
+      zoom.addEventListener('close', function () { zoom.lastElementChild.innerHTML = ''; });
+    }
+    zoom.querySelector('.zoom-head span').textContent = cap ? cap.textContent : '';
+    zoom.lastElementChild.innerHTML = '';
+    var big = svg.cloneNode(true);
+    big.removeAttribute('width'); big.removeAttribute('height'); big.removeAttribute('style');
+    zoom.lastElementChild.appendChild(big);
+    zoom.showModal();
+    var to = zoom.getBoundingClientRect();
+    animate(zoom, [{ opacity: 0, transform: 'translate(' + (from.left + from.width / 2 - to.left - to.width / 2) + 'px,' + (from.top + from.height / 2 - to.top - to.height / 2) + 'px) scale(' + from.width / to.width + ')' },
+      { opacity: 1, transform: 'none' }], { duration: '--t-page' });
   }
 
   function goTo(anchor) {
@@ -804,6 +1016,9 @@
     }
     animate(btn, [{ transform: 'scale(.97)' }, { transform: 'scale(1)' }], { easing: '--ease-spring' });
     draw(btn.querySelector('.done-mark path'), '--t-slow');
+    burst(btn, p.done === p.total ? 28 : 12, p.done === p.total ? 260 : 120);
+    var next = btn.parentNode.querySelector('.next-link');
+    animate(next, [{ transform: 'translateX(-10px)' }, { transform: 'none' }], { duration: '--t-slow', easing: '--ease-spring' });
     animate(tick, [{ transform: 'translateY(1px) scale(0)' }, { transform: 'translateY(1px) scale(1)' }], { duration: '--t-slow', easing: '--ease-spring' });
     if (p.done === p.total) {
       var badge = sidebar.querySelector('.mod-row[data-mod="' + mod.id + '"] .mod-badge');
@@ -847,6 +1062,10 @@
     var ask = t.closest('[data-q-open]');
     if (ask) { location.hash = ask.dataset.qOpen; return; }
     if (t.closest('[data-q-next]')) { nextQuestion(); return; }
+    var stop = t.closest('[data-stop]');
+    if (stop) { pickStop(stop.dataset.stop); return; }
+    var fig = t.closest('[data-zoom], .can-zoom');
+    if (fig && !t.closest('a')) { openZoom(fig.closest('figure')); return; }
     if (t.closest('#focus-search')) { e.preventDefault(); searchInput.focus(); }
   });
 
@@ -958,9 +1177,10 @@
     var h = '<div class="flashcards"><header><p class="eyebrow">Revision tool</p><h1>Interview flashcards</h1><p class="lede">Answer out loud first, then flip the card. <span id="fc-known">' + knownCount() + '</span> of ' + total + ' cards marked as known.</p></header>' +
       '<div class="fc-filters">' + trackFilter('fc-track', s.track) +
       '<span class="fc-pair"><label class="fc-keys" for="fc-mod">Module</label><select id="fc-mod">' + opt('all', 'All modules', s.mod) + options + '</select></span>' +
+      '<span class="fc-pair"><label class="fc-keys" for="fc-deck">Show</label><select id="fc-deck">' + opt('all', 'All cards', s.deck) + opt('todo', 'Not yet known', s.deck) + opt('again', 'Marked "review again"', s.deck) + '</select></span>' +
       chip('fc-level', 'all', 'All levels', s.level === 'all') + chip('fc-level', 'fresher', 'Fresher', s.level === 'fresher') + chip('fc-level', 'junior', 'Junior', s.level === 'junior') + chip('fc-level', 'mid', 'Mid', s.level === 'mid') +
       chip('fc-hot', '1', 'Hot only', s.hot) +
-      '<span class="fc-pair"><label class="fc-keys" for="fc-deck">Show</label><select id="fc-deck">' + opt('all', 'All cards', s.deck) + opt('todo', 'Not yet known', s.deck) + opt('again', 'Marked "review again"', s.deck) + '</select></span></div>';
+      '</div>';
     if (!s.order.length) {
       h += '<div class="panel">' + (total ? 'No cards match these filters.'
         : 'No ' + esc(trackById(s.track) ? trackById(s.track).title : '') + ' flashcards yet. Choose another track above.') + '</div>';
@@ -1026,6 +1246,11 @@
     var at = function (x, o) { return { transform: 'translateX(' + x + 'px)', opacity: o }; };
     fcSwap(card, [at(0, 1), at(-24 * dir, 0)], { duration: '--t-fast', easing: '--ease-in-out' }, [at(24 * dir, 0), at(0, 1)], { duration: '--t-base' });
   }
+  // A marked card is thrown off the deck, right for known and left for again; the next one rises from underneath.
+  function throwCard(card, dir) {
+    fcSwap(card, [{ transform: 'none', opacity: 1 }, { transform: 'translateX(' + 46 * dir + '%) rotate(' + 7 * dir + 'deg)', opacity: 0 }], { duration: 260, easing: 'cubic-bezier(.5,0,.8,.5)' },
+      [{ transform: 'translateY(12px) scale(.96)', opacity: .4 }, { transform: 'none', opacity: 1 }], { duration: '--t-base' });
+  }
   // Got it / Review again: the border says which, then the deck moves on.
   function markAndSlide(card, mark) {
     if (!canAnimate()) { paintCard(); return; }
@@ -1034,8 +1259,8 @@
     fcTimer = setTimeout(function () {
       fcPending = null;
       card.classList.remove('is-flash-' + mark);
-      slideCard(card, 1);
-    }, ms('--t-base'));
+      throwCard(card, mark === 'known' ? 1 : -1);
+    }, ms('--t-fast'));
   }
 
   function fcAction(a) {
